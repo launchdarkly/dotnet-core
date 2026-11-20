@@ -269,7 +269,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 version,
                 flag.Deleted, flag.On, flag.Prerequisites, flag.Targets, flag.ContextTargets, flag.Rules, flag.Fallthrough,
                 flag.OffVariation, flag.Variations, flag.Salt, flag.TrackEvents, flag.TrackEventsFallthrough,
-                flag.DebugEventsUntilDate, flag.ClientSide, flag.SamplingRatio, flag.ExcludeFromSummaries, flag.Migration);
+                flag.DebugEventsUntilDate, flag.ClientSide, flag.ClientSideAvailability, flag.SamplingRatio, flag.ExcludeFromSummaries, flag.Migration);
 
         private static Segment SegmentWithVersion(Segment segment, int version) =>
             segment.Version == version ? segment :

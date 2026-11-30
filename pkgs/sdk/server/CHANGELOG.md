@@ -17,7 +17,6 @@
 * Make TestData ValueForAll return its value when targeting is off ([#400](https://github.com/launchdarkly/dotnet-core/issues/400)) ([c8fef92](https://github.com/launchdarkly/dotnet-core/commit/c8fef92a40c9cb307a94704dfb36024e4e6da787))
 * Prevent flags in a persistent store from becoming available to mobile keys ([#418](https://github.com/launchdarkly/dotnet-core/issues/418)) ([16d1c05](https://github.com/launchdarkly/dotnet-core/commit/16d1c0584eb3380c414b759e523954938ee58534))
 * Retry a file data load whose read fails, and make the retry tests and the FDv2 fallback test robust to timing ([#395](https://github.com/launchdarkly/dotnet-core/issues/395)) ([741b662](https://github.com/launchdarkly/dotnet-core/commit/741b6628039cb206cfbb81b125a20323998494ab))
-* Write a JSON tombstone for deleted items in the DynamoDB store ([#409](https://github.com/launchdarkly/dotnet-core/issues/409)) ([d93f42a](https://github.com/launchdarkly/dotnet-core/commit/d93f42a9a6c8b6cad03482e0d29970b85ef97941))
 
 ## [8.17.2](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v8.17.1...LaunchDarkly.ServerSdk-v8.17.2) (2026-10-05)
 

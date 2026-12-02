@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace LaunchDarkly.Sdk.Server.Internal.Model
 {
@@ -65,10 +66,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.Model
             "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'ffffK",
             "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffK",
             "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'ffffffK",
-            "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK",
-            "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'ffffffffK",
-            "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffffK"
+            "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK"
         };
+
+        // A .NET custom format takes at most 7 fractional digits, because DateTime has a resolution of
+        // 100 nanoseconds. This pattern finds an 8- or 9-digit fraction, so that ValueToDate can remove the
+        // extra digits. A fraction of 10 or more digits does not match, so it still fails to parse.
+        private static readonly Regex FractionalSecondsBeyondTicks =
+            new Regex(@"(:\d{2}\.\d{7})\d{1,2}(?!\d)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         public static IEnumerable<Operator> All = new Operator[]
         {
@@ -161,7 +166,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.Model
         {
             if (value.IsString)
             {
-                if (DateTime.TryParseExact(value.AsString, Rfc3339FormatsWithOptionalFractionalSeconds,
+                var dateString = FractionalSecondsBeyondTicks.Replace(value.AsString, "$1", 1);
+                if (DateTime.TryParseExact(dateString, Rfc3339FormatsWithOptionalFractionalSeconds,
                     DateTimeFormatInfo.InvariantInfo, DateTimeStyles.AdjustToUniversal, out var dateTime))
                 {
                     return dateTime.ToUniversalTime();

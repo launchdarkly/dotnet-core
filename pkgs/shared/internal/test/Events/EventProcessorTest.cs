@@ -724,7 +724,10 @@ namespace LaunchDarkly.Sdk.Internal.Events
                 Interlocked.Add(ref nowMillis, (long)TimeSpan.FromMinutes(1.5).TotalMilliseconds);
                 captured.Events.Clear();
                 RecordCustom(ep, BasicCustom);
-                FlushAndWait(ep, captured);
+                // Wait for the flush worker, not just the payload: the worker records the outcome and logs
+                // the resumption after the send returns.
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
 
                 Assert.Collection(captured.Events,
                     item => CheckIndexEvent(item, _fixedTimestamp, _contextJson),

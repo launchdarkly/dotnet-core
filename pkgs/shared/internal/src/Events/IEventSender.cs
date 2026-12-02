@@ -25,7 +25,9 @@ namespace LaunchDarkly.Sdk.Internal.Events
     {
         Succeeded,
         Failed,
-        FailedAndMustShutDown
+        FailedUnexpectedly,
+        [Obsolete("Use FailedUnexpectedly. Shutdown is no longer acceptable.")]
+        FailedAndMustShutDown = FailedUnexpectedly
     };
 
     public struct EventSenderResult

@@ -56,5 +56,8 @@ namespace LaunchDarkly.Sdk.Internal.Events
         /// preserves the original single aggregated summary behavior.
         /// </remarks>
         public bool PerContextSummaries { get; set; }
+
+        // Monotonic clock, in milliseconds, for the delivery cooldown; null uses the default clock.
+        internal Func<long> CooldownClockMillis { get; set; }
     }
 }

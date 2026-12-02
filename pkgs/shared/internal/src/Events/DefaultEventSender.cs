@@ -94,8 +94,8 @@ namespace LaunchDarkly.Sdk.Internal.Events
                 using (var cts = new CancellationTokenSource(_timeout))
                 {
                     string errorMessage = null;
-                    bool canRetry = false;
-                    bool mustShutDown = false;
+                    bool unexpected = false;
+                    bool tooLarge = false;
 
                     try
                     {
@@ -118,9 +118,18 @@ namespace LaunchDarkly.Sdk.Internal.Events
                                 }
                                 else
                                 {
-                                    errorMessage = HttpErrors.ErrorMessageBase((int)response.StatusCode);
-                                    canRetry = HttpErrors.IsRecoverable((int)response.StatusCode);
-                                    mustShutDown = !canRetry;
+                                    int status = (int)response.StatusCode;
+                                    errorMessage = HttpErrors.ErrorMessageBase(status);
+                                    if (status == 413)
+                                    {
+                                        // Only this payload is at fault: drop it without retrying, and
+                                        // leave delivery enabled, since a smaller payload may succeed.
+                                        tooLarge = true;
+                                    }
+                                    else
+                                    {
+                                        unexpected = HttpErrors.ClassifyHttpFailure(status) == FailureClass.Unexpected;
+                                    }
                                 }
                             }
                         }
@@ -137,26 +146,25 @@ namespace LaunchDarkly.Sdk.Internal.Events
                         {
                             // Otherwise this was a request timeout.
                             errorMessage = "Timed out";
-                            canRetry = true;
                         }
                     }
                     catch (Exception e)
                     {
                         errorMessage = string.Format("Error ({0})", LogValues.ExceptionSummary(e));
-                        canRetry = true;
                     }
-                    string nextStepDesc = canRetry ?
-                        (attempt == MaxAttempts - 1 ? "will not retry" : "will retry after one second") :
-                        "giving up permanently";
+                    if (tooLarge)
+                    {
+                        _logger.Warn("{0} sending {1}; the payload was too large, it was dropped and not retried",
+                            errorMessage, description);
+                        return new EventSenderResult(DeliveryStatus.Failed, null);
+                    }
+                    if (unexpected)
+                    {
+                        _logger.Error("{0} sending {1}; the payload will not be retried", errorMessage, description);
+                        return new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null);
+                    }
+                    string nextStepDesc = attempt == MaxAttempts - 1 ? "will not retry" : "will retry after one second";
                     _logger.Warn("{0} sending {1}; {2}", errorMessage, description, nextStepDesc);
-                    if (mustShutDown)
-                    {
-                        return new EventSenderResult(DeliveryStatus.FailedAndMustShutDown, null);
-                    }
-                    if (!canRetry)
-                    {
-                        break;
-                    }
                 }
             }
             return new EventSenderResult(DeliveryStatus.Failed, null);

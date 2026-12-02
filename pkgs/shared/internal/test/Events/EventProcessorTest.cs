@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using LaunchDarkly.Logging;
 using LaunchDarkly.Sdk.Json;
 using Moq;
 using Xunit;
@@ -668,21 +669,19 @@ namespace LaunchDarkly.Sdk.Internal.Events
         }
 
         [Fact]
-        public void EventsAreNotPostedAfterUnrecoverableFailure()
+        public void EventsAreNotPostedDuringCooldownAfterUnexpectedFailure()
         {
             var mockSender = MakeMockSender();
             var captured = EventCapture.From(mockSender,
-                new EventSenderResult(DeliveryStatus.FailedAndMustShutDown, null));
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
 
             using (var ep = MakeProcessor(_config, mockSender))
             {
                 RecordIdentify(ep, _fixedTimestamp, _context);
                 // Use the synchronous FlushAndWait so the flush fully completes -- including the
-                // processor setting its disabled flag in response to FailedAndMustShutDown -- before
-                // we flush again. The capture-based helper only waits for the payload to be sent,
-                // which races the disable on slow runners and lets the second flush's payload slip
-                // through. We still drain this first payload (AwaitPayload) so ExpectNoMorePayloads
-                // below only sees payloads produced *after* the shutdown.
+                // processor opening a cooldown window in response to FailedUnexpectedly -- before
+                // we flush again. We still drain this first payload (AwaitPayload) so
+                // ExpectNoMorePayloads below only sees payloads produced *after* the window opened.
                 ep.FlushAndWait(TimeSpan.FromSeconds(5));
                 captured.AwaitPayload();
 
@@ -692,6 +691,241 @@ namespace LaunchDarkly.Sdk.Internal.Events
                 RecordCustom(ep, BasicCustom);
                 ep.Flush();
                 captured.ExpectNoMorePayloads();
+            }
+        }
+
+        [Fact]
+        public void DeliveryResumesAfterCooldownWindow()
+        {
+            long nowMillis = 0;
+            _config.CooldownClockMillis = () => Interlocked.Read(ref nowMillis);
+            var result = new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null);
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender, () => result);
+            var logCapture = Logs.Capture();
+
+            using (var ep = new EventProcessor(_config, mockSender.Object, new TestContextDeduplicator(),
+                null, null, logCapture.Logger(""), null))
+            {
+                RecordIdentify(ep, _fixedTimestamp, _context);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+
+                // Still inside the window: nothing is attempted, even once the endpoint would succeed.
+                result = new EventSenderResult(DeliveryStatus.Succeeded, null);
+                Interlocked.Add(ref nowMillis, (long)TimeSpan.FromMinutes(4).TotalMilliseconds);
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.ExpectNoMorePayloads();
+
+                // Past the window: the next flush probes and delivers only what was recorded since the
+                // in-window discard. The window's opening made the deduplicator forget the context, so the
+                // payload introduces it again.
+                Interlocked.Add(ref nowMillis, (long)TimeSpan.FromMinutes(1.5).TotalMilliseconds);
+                captured.Events.Clear();
+                RecordCustom(ep, BasicCustom);
+                FlushAndWait(ep, captured);
+
+                Assert.Collection(captured.Events,
+                    item => CheckIndexEvent(item, _fixedTimestamp, _contextJson),
+                    item => CheckCustomEvent(item, BasicCustom, _contextJson));
+                Assert.Equal(1, logCapture.GetMessages().Count(m =>
+                    m.Level == LogLevel.Info && m.Text.Contains("Event delivery resumed after cooldown")));
+            }
+        }
+
+        [Fact]
+        public void OpeningCooldownWindowForgetsContextKeys()
+        {
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender,
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
+            var deduplicator = new TestContextDeduplicator();
+
+            using (var ep = new EventProcessor(_config, mockSender.Object, deduplicator, null, null, NullLogger, null))
+            {
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+                // The window-opening worker queues the request to forget context keys before the flush
+                // completes, so one sync is enough for the main loop to have handled it.
+                ep.WaitUntilInactive();
+
+                Assert.Equal(1, deduplicator.FlushCount);
+            }
+        }
+
+        [Fact]
+        public void InWindowDiscardForgetsContextIntroductions()
+        {
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender,
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
+            var deduplicator = new TestContextDeduplicator();
+
+            using (var ep = new EventProcessor(_config, mockSender.Object, deduplicator, null, null, NullLogger, null))
+            {
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+                ep.WaitUntilInactive();
+                var flushesAfterWindowOpened = deduplicator.FlushCount;
+
+                // A context first seen inside the window is introduced by an index event that is then
+                // discarded, so the deduplicator must forget it.
+                RecordCustom(ep, new TestCustomEventProperties
+                {
+                    Timestamp = _fixedTimestamp,
+                    Context = Context.New("otherKey"),
+                    Key = "eventkey"
+                });
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.ExpectNoMorePayloads();
+
+                Assert.Equal(flushesAfterWindowOpened + 1, deduplicator.FlushCount);
+            }
+        }
+
+        [Fact]
+        public void InWindowDiscardWithoutIntroductionsLeavesDeduplicatorAlone()
+        {
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender,
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
+            var deduplicator = new TestContextDeduplicator();
+
+            using (var ep = new EventProcessor(_config, mockSender.Object, deduplicator, null, null, NullLogger, null))
+            {
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+                ep.WaitUntilInactive();
+
+                // The processor is idle, so the context can be made known again directly. A custom event
+                // for it then carries no index event, and its in-window discard must not make the
+                // deduplicator forget anything.
+                deduplicator.ProcessContext(_context);
+                var flushesBefore = deduplicator.FlushCount;
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.ExpectNoMorePayloads();
+
+                Assert.Equal(flushesBefore, deduplicator.FlushCount);
+            }
+        }
+
+        [Fact]
+        public void InWindowDiscardReportsNoBatchToDiagnostics()
+        {
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender,
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
+            EventCapture.DiagnosticsFrom(mockSender);
+            var mockDiagnosticStore = MakeDiagnosticStore(null, null,
+                new DiagnosticEvent(LdValue.BuildObject().Add("stats", "testValue").Build()));
+            mockDiagnosticStore.Setup(d => d.IncrementDeduplicatedUsers());
+
+            using (var ep = MakeProcessor(_config, mockSender, mockDiagnosticStore.Object, null, new CountdownEvent(1)))
+            {
+                RecordIdentify(ep, _fixedTimestamp, _context);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.ExpectNoMorePayloads();
+
+                mockDiagnosticStore.Verify(d => d.RecordEventsInBatch(0), Times.Once());
+            }
+        }
+
+        [Fact]
+        public void InWindowFlushCompletesEvenIfDiscardThrows()
+        {
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender,
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
+            EventCapture.DiagnosticsFrom(mockSender);
+            var mockDiagnosticStore = MakeDiagnosticStore(null, null,
+                new DiagnosticEvent(LdValue.BuildObject().Add("stats", "testValue").Build()));
+            mockDiagnosticStore.Setup(d => d.IncrementDeduplicatedUsers());
+            mockDiagnosticStore.Setup(d => d.RecordEventsInBatch(0)).Throws(new InvalidOperationException("sorry"));
+
+            using (var ep = MakeProcessor(_config, mockSender, mockDiagnosticStore.Object, null, new CountdownEvent(1)))
+            {
+                RecordIdentify(ep, _fixedTimestamp, _context);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)), "an in-window flush must complete even if the discard throws");
+            }
+        }
+
+        [Fact]
+        public void SenderExceptionBreaksSuccessStreak()
+        {
+            long nowMillis = 0;
+            _config.CooldownClockMillis = () => Interlocked.Read(ref nowMillis);
+            Func<EventSenderResult> result = () => new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null);
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender, () => result());
+            var logCapture = Logs.Capture();
+
+            using (var ep = new EventProcessor(_config, mockSender.Object, new TestContextDeduplicator(),
+                null, null, logCapture.Logger(""), null))
+            {
+                // Open a 5 minute window, then let it elapse.
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                Interlocked.Add(ref nowMillis, (long)TimeSpan.FromMinutes(5.5).TotalMilliseconds);
+
+                // Success, a lost batch, then success again: the two successes are not consecutive, so
+                // the next unexpected failure must step the ladder to 10 minutes, not reset it to 5.
+                result = () => new EventSenderResult(DeliveryStatus.Succeeded, null);
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                result = () => throw new InvalidOperationException("sorry");
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                result = () => new EventSenderResult(DeliveryStatus.Succeeded, null);
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                result = () => new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null);
+                RecordCustom(ep, BasicCustom);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+
+                Assert.Equal(1, logCapture.GetMessages().Count(m =>
+                    m.Level == LogLevel.Error && m.Text.Contains("not be attempted for the next 600 seconds")));
+            }
+        }
+
+        [Fact]
+        public void InWindowDiscardWarnsOncePerWindow()
+        {
+            var logCapture = Logs.Capture();
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender,
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
+
+            using (var ep = new EventProcessor(_config, mockSender.Object, new TestContextDeduplicator(),
+                null, null, logCapture.Logger(""), null))
+            {
+                RecordIdentify(ep, _fixedTimestamp, _context);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+
+                for (var i = 0; i < 3; i++)
+                {
+                    RecordCustom(ep, BasicCustom);
+                    Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                }
+                captured.ExpectNoMorePayloads();
+
+                Assert.Equal(1, logCapture.GetMessages().Count(m =>
+                    m.Level == LogLevel.Warn && m.Text.Contains("event delivery is cooling down")));
+                Assert.Equal(2, logCapture.GetMessages().Count(m =>
+                    m.Level == LogLevel.Debug && m.Text.Contains("event delivery is cooling down")));
             }
         }
 
@@ -1018,7 +1252,14 @@ namespace LaunchDarkly.Sdk.Internal.Events
         internal static EventCapture DiagnosticsFrom(Mock<IEventSender> mockSender) =>
             From(mockSender, EventDataKind.DiagnosticEvent, new EventSenderResult(DeliveryStatus.Succeeded, null));
 
-        internal static EventCapture From(Mock<IEventSender> mockSender, EventDataKind forKind, EventSenderResult result)
+        internal static EventCapture From(Mock<IEventSender> mockSender, EventDataKind forKind, EventSenderResult result) =>
+            From(mockSender, forKind, () => result);
+
+        // The result is read on each send, so a test can change the outcome part way through.
+        internal static EventCapture From(Mock<IEventSender> mockSender, Func<EventSenderResult> result) =>
+            From(mockSender, EventDataKind.AnalyticsEvents, result);
+
+        internal static EventCapture From(Mock<IEventSender> mockSender, EventDataKind forKind, Func<EventSenderResult> result)
         {
             var ec = new EventCapture();
             mockSender.Setup(
@@ -1038,7 +1279,7 @@ namespace LaunchDarkly.Sdk.Internal.Events
                     ec.EventsQueue.Add(e);
                 }
                 ec.Payloads.Add(parsed);
-            }).Returns(Task.FromResult(result));
+            }).Returns(() => Task.FromResult(result()));
             return ec;
         }
     }
@@ -1046,10 +1287,15 @@ namespace LaunchDarkly.Sdk.Internal.Events
     class TestContextDeduplicator : IContextDeduplicator
     {
         private HashSet<string> _contextKeys = new HashSet<string>();
+        private int _flushCount;
         public TimeSpan? FlushInterval => null;
+
+        public int FlushCount => Volatile.Read(ref _flushCount);
 
         public void Flush()
         {
+            _contextKeys.Clear();
+            Interlocked.Increment(ref _flushCount);
         }
 
         public bool ProcessContext(in Context context)

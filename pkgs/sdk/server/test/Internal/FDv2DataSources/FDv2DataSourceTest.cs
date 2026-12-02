@@ -1598,6 +1598,44 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 mockActionable.CallSequence);
         }
 
+        [Theory]
+        [InlineData(DataSourceState.Interrupted, DataSourceState.Valid, 200, 400, "GoToFirst")]
+        [InlineData(DataSourceState.Valid, DataSourceState.Interrupted, 400, 200, "GoToNext")]
+        public async Task LaterStatusStopsTheConditionOfTheEarlierStatus(DataSourceState firstState,
+            DataSourceState secondState, int interruptedFallbackMs, int validRecoveryMs, string expectedMove)
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetIsAtFirst(false);
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(mockActionable, TestLogger,
+                TimeSpan.FromMilliseconds(interruptedFallbackMs), TimeSpan.FromMilliseconds(validRecoveryMs));
+
+            // The condition of the first status has the shorter timeout. The move shows which condition was met.
+            applier.UpdateStatus(firstState, null);
+            applier.UpdateStatus(secondState, null);
+            await WaitForCall(mockActionable, "StartCurrent");
+
+            Assert.Equal(new List<string> { "DisposeCurrent", expectedMove, "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task RepeatedInterruptionsKeepTheFirstInterruptedFallbackDeadline()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            // The startup timeout is later than the deadline of the first interruption, and earlier than a
+            // deadline counted from the second interruption.
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(mockActionable, TestLogger,
+                TimeSpan.FromMilliseconds(300), TimeSpan.FromHours(1), () => false, TimeSpan.FromMilliseconds(500));
+
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+            await Task.Delay(TimeSpan.FromMilliseconds(250));
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+            await WaitForCall(mockActionable, "StartCurrent");
+
+            AssertLogMessageRegex(true, LogLevel.Warn, ".*interrupted for more than.*");
+            AssertLogMessageRegex(false, LogLevel.Info, ".*has not provided data within.*");
+        }
+
         private static ChangeSet<ItemDescriptor> EmptyFullChangeSet() =>
             new ChangeSet<ItemDescriptor>(ChangeSetType.Full, Selector.Make(1, "state"),
                 new List<KeyValuePair<DataKind, KeyedItems<ItemDescriptor>>>(), null);
@@ -1630,8 +1668,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             dataSource.Dispose();
         }
 
-        [Fact]
-        public async Task OnlyRemainingSynchronizerKeepsRunningUntilItProvidesData()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task OnlyRemainingSynchronizerKeepsRunningUntilItProvidesData(bool withBlockedSynchronizer)
         {
             var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
             SourceFactory blockedFactory = (updatesSink) => new MockDataSourceWithInit(() =>
@@ -1650,15 +1690,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 });
             };
 
+            var synchronizers = withBlockedSynchronizer
+                ? new List<SourceFactory> { blockedFactory, slowFactory }
+                : new List<SourceFactory> { slowFactory };
             var dataSource = FDv2DataSource.CreateFDv2DataSource(capturingSink, new List<SourceFactory>(),
-                new List<SourceFactory> { blockedFactory, slowFactory }, new List<SourceFactory>(), TestLogger,
-                TimeSpan.FromMilliseconds(500));
+                synchronizers, new List<SourceFactory>(), TestLogger, TimeSpan.FromMilliseconds(500));
 
-            // The first synchronizer is blocked. The second provides data after three startup timeouts.
+            // Either the first synchronizer is blocked or the slow one is the only one configured. The slow
+            // one provides data after three startup timeouts.
             Assert.True(await StartWithTimeout(dataSource));
             dataSource.Dispose();
 
-            // With no other synchronizer left, the second one was not restarted.
+            // With no other synchronizer left, the slow one was not restarted.
             Assert.Equal(1, Volatile.Read(ref slowBuilds));
         }
 

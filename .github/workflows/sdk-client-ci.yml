@@ -20,7 +20,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ./.github/actions/xcode-select
         with:
@@ -31,7 +31,7 @@ jobs:
         run: echo "$(cat pkgs/sdk/client/github_actions.env)" >> $GITHUB_ENV
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0
 
@@ -65,5 +65,29 @@ jobs:
       - uses: ./.github/actions/build-docs
         with:
           workspace_path: ${{ env.WORKSPACE_PATH}}
+
+  build-and-test-windows:
+    strategy:
+      matrix:
+        test_framework: [net8.0, net48]
+      fail-fast: false
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      BUILDFRAMEWORKS: 'netstandard2.0;net8.0'
+      TESTFRAMEWORK: ${{ matrix.test_framework }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Env from project's Env file
+        shell: bash
+        run: echo "$(cat pkgs/sdk/client/github_actions.env)" >> $GITHUB_ENV
+
+      - uses: ./.github/actions/ci
+        with:
+          project_file: ${{ env.PROJECT_FILE }}
+          test_project_file: ${{ env.TEST_PROJECT_FILE }}
+          target_test_framework: ${{ matrix.test_framework }}
 
 # TODO: resolve issue with emulator and device tests

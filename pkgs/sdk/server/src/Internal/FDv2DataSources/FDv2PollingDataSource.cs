@@ -123,6 +123,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     Shutdown(fallbackError);
                     return;
                 }
+
+                // A response must contain at least one event. A response with no events is not
+                // valid, so report it as invalid data. An initializer then moves to the next
+                // initializer, and a synchronizer polls again.
+                if (!response.Value.Events.Any())
+                {
+                    HandleJsonError("FDv2 polling response contains no events");
+                }
             }
             catch (UnsuccessfulResponseException ex)
             {
@@ -246,7 +254,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             if (!(_dataSourceUpdates is ITransactionalDataSourceUpdates transactionalDataSourceUpdates))
                 throw new InvalidOperationException("Cannot apply updates to non-transactional data source");
 
-            var dataStoreChangeSet = FDv2ChangeSetTranslator.ToChangeSet(fdv2ChangeSet, _log, _environmentId, fdv1Fallback);
+            // This source delivers LaunchDarkly data, which it declares may be persisted. An initializer or
+            // synchronizer declares that for every basis and delta it returns (DATASYSTEM 1.1.7 and 1.2.8).
+            var dataStoreChangeSet = FDv2ChangeSetTranslator.ToChangeSet(fdv2ChangeSet, _log, true,
+                environmentId: _environmentId, fdv1Fallback: fdv1Fallback);
 
             // If the update fails, then we wait until the next poll and try again.
             // This is different from a streaming data source, which will need to re-start to get an initial

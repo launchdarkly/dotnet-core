@@ -3,6 +3,22 @@
 All notable changes to the LaunchDarkly Client-Side SDK for .NET will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org).
 
+## [5.10.4](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ClientSdk-v5.10.3...LaunchDarkly.ClientSdk-v5.10.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* Drop Track events with a NaN or infinite metric value ([#427](https://github.com/launchdarkly/dotnet-core/issues/427)) ([3c9c2b2](https://github.com/launchdarkly/dotnet-core/commit/3c9c2b2ecd15a7a28583a501d2a4b211f873791f))
+* Record no variation and a WRONG_TYPE reason in events when a typed evaluation has the wrong type ([#408](https://github.com/launchdarkly/dotnet-core/issues/408)) ([42f5d8d](https://github.com/launchdarkly/dotnet-core/commit/42f5d8d20bfca8ebcbc922a608e66bc2416a6cea))
+* Restart the stream when a patch or delete event has invalid data ([#412](https://github.com/launchdarkly/dotnet-core/issues/412)) ([2e28d4b](https://github.com/launchdarkly/dotnet-core/commit/2e28d4b78ac36a7a9f960fd21e4e34412c288d76))
+
+## [5.10.3](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ClientSdk-v5.10.2...LaunchDarkly.ClientSdk-v5.10.3) (2026-11-09)
+
+
+### Bug Fixes
+
+* persist generated context keys on .NET Framework and fix NoPersistence crash ([#399](https://github.com/launchdarkly/dotnet-core/issues/399)) ([8b08295](https://github.com/launchdarkly/dotnet-core/commit/8b082956ed8a91cff1453c0bb4c31ba075a231fa))
+
 ## [5.10.2](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ClientSdk-v5.10.1...LaunchDarkly.ClientSdk-v5.10.2) (2026-10-02)
 
 

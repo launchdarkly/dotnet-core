@@ -32,7 +32,7 @@ runs:
   using: composite
   steps:
     - name: Setup dotnet build tools
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 8.0
 
@@ -50,7 +50,7 @@ runs:
 
     - name: Start Persistent Stores
       if: inputs.enable_persistence_tests == 'true'
-      uses: launchdarkly/gh-actions/actions/persistent-stores@persistent-stores-v0
+      uses: launchdarkly/gh-actions/actions/persistent-stores@persistent-stores/v0
       with:
         redis: true
         dynamodb: true
@@ -81,7 +81,7 @@ runs:
         echo "SUPPRESSION_FILE_FDV2=$(dirname ./${{ inputs.service_project_file }})/test-supressions-fdv2.txt" >> $GITHUB_ENV
 
     - name: Run Contract Tests
-      uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests-v1
+      uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests/v1
       with:
         test_service_port: ${{ inputs.test_service_port }}
         enable_persistence_tests: ${{ inputs.enable_persistence_tests }}
@@ -92,7 +92,7 @@ runs:
 
     - name: Run Contract Tests FDv2 Flavor
       if: inputs.run_fdv2_tests == 'true'
-      uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests-v1
+      uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests/v1
       with:
         test_service_port: ${{ inputs.test_service_port }}
         version: 'v3'
@@ -103,7 +103,7 @@ runs:
 
     - name: Upload test service log on failure
       if: failure() && inputs.run_fdv2_tests == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: contract-test-service-log-${{ runner.os }}-${{ runner.arch }}
         path: test-service.log

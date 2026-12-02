@@ -153,12 +153,41 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
                 var changeSet = _updateSink.Applies.ExpectValue();
                 Assert.Equal(ChangeSetType.Full, changeSet.Type);
+                Assert.True(changeSet.ShouldPersist);
                 var allData = changeSet.Data.SelectMany(kv => kv.Value.Items).ToList();
 
                 Assert.Equal(3, allData.Count);
                 Assert.Contains(allData, item => item.Key == "should-crash");
                 Assert.Contains(allData, item => item.Key == "verbose-response");
                 Assert.Contains(allData, item => item.Key == "always-gift-card");
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task SelectorlessFullTransferInitializes(bool withObject)
+        {
+            using (var dataSource = MakeDataSource())
+            {
+                var startTask = dataSource.Start();
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent",
+                    CreateServerIntentJson("xfer-full", "", 0)));
+                if (withObject)
+                {
+                    _mockEventSource.TriggerMessage(CreateMessageEvent("put-object",
+                        CreatePutObjectJson("flag", "flag1", 1, @"{""key"":""flag1"",""on"":true,""version"":1}")));
+                }
+                _mockEventSource.TriggerMessage(CreateMessageEvent("payload-transferred",
+                    CreatePayloadTransferredJson("", 0)));
+
+                Assert.True(await startTask);
+                Assert.True(dataSource.Initialized);
+                var changeSet = _updateSink.Applies.ExpectValue();
+                Assert.Equal(ChangeSetType.Full, changeSet.Type);
+                Assert.Equal(Selector.Empty, changeSet.Selector);
+                Assert.Equal(withObject ? 1 : 0, changeSet.Data.SelectMany(kv => kv.Value.Items).Count());
             }
         }
 
@@ -233,6 +262,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
                 var changeSet = _updateSink.Applies.ExpectValue();
                 Assert.Equal(ChangeSetType.Partial, changeSet.Type);
+                Assert.True(changeSet.ShouldPersist);
                 var flags = changeSet.Data.FirstOrDefault(kv => kv.Key == DataModel.Features).Value.Items;
                 Assert.Single(flags);
                 Assert.Contains(flags, kv => kv.Key == "new-flag" && kv.Value.Item != null && kv.Value.Version == 10);

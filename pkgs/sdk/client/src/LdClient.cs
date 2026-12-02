@@ -833,8 +833,11 @@ namespace LaunchDarkly.Sdk.Client
             {
                 if (checkType && !defaultJson.IsNull && flag.Value.Type != defaultJson.Type)
                 {
-                    valueJson = defaultJson;
-                    result = new EvaluationDetail<T>(defaultValue, null,
+                    // The event describes the result that the application gets: the default value,
+                    // no variation, and the WRONG_TYPE reason.
+                    SendEvaluationEventIfOnline(eventFactory.NewDefaultValueEvaluationEvent(featureKey, flag,
+                        Context, defaultJson, EvaluationErrorKind.WrongType));
+                    return new EvaluationDetail<T>(defaultValue, null,
                         EvaluationReason.ErrorReason(EvaluationErrorKind.WrongType));
                 }
                 else
@@ -885,6 +888,11 @@ namespace LaunchDarkly.Sdk.Client
         /// <inheritdoc/>
         public void Track(string eventName, LdValue data, double metricValue)
         {
+            if (double.IsNaN(metricValue) || double.IsInfinity(metricValue))
+            {
+                _log.Warn("Track called with non-finite metric value for event \"{0}\"; event was not recorded", eventName);
+                return;
+            }
             EventProcessorIfEnabled().RecordCustomEvent(new EventProcessorTypes.CustomEvent
             {
                 Timestamp = UnixMillisecondTime.Now,

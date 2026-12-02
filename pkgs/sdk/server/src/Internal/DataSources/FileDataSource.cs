@@ -16,6 +16,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
     internal sealed class FileDataSource : IDataSource
     {
         private readonly IDataSourceUpdates _dataSourceUpdates;
+        private readonly bool _shouldPersist;
         private readonly List<string> _paths;
         private readonly IDisposable _reloader;
         private readonly FlagFileParser _parser;
@@ -53,14 +54,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// null to parse JSON only</param>
         /// <param name="skipMissingPaths">true to skip missing files instead of failing the load</param>
         /// <param name="duplicateKeysHandling">how to handle a key that appears in more than one file</param>
+        /// <param name="shouldPersist">whether the FDv2 data system may write the file data to a persistent
+        /// store</param>
         /// <param name="logger">the destination for log output</param>
         public FileDataSource(IDataSourceUpdates dataSourceUpdates, FileDataTypes.IFileReader fileReader,
             List<string> paths, bool autoUpdate, Func<string, object> alternateParser, bool skipMissingPaths,
             FileDataTypes.DuplicateKeysHandling duplicateKeysHandling,
+            bool shouldPersist,
             Logger logger)
         {
             _logger = logger;
             _dataSourceUpdates = dataSourceUpdates;
+            _shouldPersist = shouldPersist;
             _paths = new List<string>(paths);
             _parser = new FlagFileParser(alternateParser);
             _dataMerger = new FlagFileDataMerger(duplicateKeysHandling);
@@ -174,28 +179,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     }
                     catch (Exception e)
                     {
-                        if (isRetry)
-                        {
-                            // A transient read error (for example, a writer replacing the file)
-                            // must not end a retry episode early: paths that were promised
-                            // retries would keep stale data with budget remaining, and another
-                            // file-change notification is not guaranteed. Charge the failure to
-                            // the same per-path budget and continue the chain; it logs a Warn
-                            // while retrying and an Error only on give-up.
-                            HandleRetryLoadFailure(path, e);
-                        }
-                        else
-                        {
-                            LogHelpers.LogException(_logger, "Failed to load " + path, e);
-                        }
+                        HandleReadFailure(path, e);
                         return;
                     }
                 }
 
+                // The data set carries the persistence flag as well as the configurer, so that a configurer
+                // that wraps this data source's builder still keeps file data out of a persistent store.
                 var allData = new FullDataSet<ItemDescriptor>(
                     ImmutableDictionary.Create<DataKind, KeyedItems<ItemDescriptor>>()
                         .SetItem(DataModel.Features, new KeyedItems<ItemDescriptor>(flags))
-                        .SetItem(DataModel.Segments, new KeyedItems<ItemDescriptor>(segments))
+                        .SetItem(DataModel.Segments, new KeyedItems<ItemDescriptor>(segments)),
+                    _shouldPersist
                 );
                 _dataSourceUpdates.Init(allData);
                 _loadedValidData = true;
@@ -234,18 +229,29 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
         }
 
-        // Called under _updateLock when a retry attempt fails before parsing (for example, a
-        // transient read error). Charges the failure to the path's per-episode budget and
-        // continues or ends the retry chain.
-        private void HandleRetryLoadFailure(string path, Exception e)
+        // Called under _updateLock when reading a path fails. A read error can be transient (for
+        // example, a writer replacing the file), and another file-change notification is not
+        // guaranteed, whether the load was a retry or was started by Start or a file-change
+        // notification. So, like a parse failure, it is charged to the path's per-episode budget,
+        // and the retry chain continues or ends; it logs a Warn while retrying and an Error only on
+        // give-up. A load started from outside must not end the chain either: it starts a new
+        // episode, so without a retry of its own, nothing would read the files again.
+        private void HandleReadFailure(string path, Exception e)
         {
+            if (!_autoUpdate)
+            {
+                // With auto-update off, files are documented to be loaded only once.
+                LogHelpers.LogException(_logger, "Failed to load " + path, e);
+                return;
+            }
+
             _loadFailureCounts.TryGetValue(path, out var previousAttempts);
             var attempts = previousAttempts + 1;
             _loadFailureCounts[path] = attempts;
 
             if (attempts < MaxLoadAttempts)
             {
-                _logger.Warn("{0}: Failed to read file on a retry ({1}); will retry again in {2} ms",
+                _logger.Warn("{0}: Failed to read file ({1}); will retry in {2} ms",
                     path, LogValues.ExceptionSummary(e), RetryDelay.TotalMilliseconds);
                 _logger.Debug("{0}", LogValues.ExceptionTrace(e));
                 ScheduleRetry();

@@ -1,5 +1,23 @@
 # Changelog
 
+## [9.0.0-alpha.3](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v9.0.0-alpha.2...LaunchDarkly.ServerSdk-v9.0.0-alpha.3) (2026-12-02)
+
+
+### Features
+
+* Let each data source decide whether FDv2 writes its data to a persistent store ([#390](https://github.com/launchdarkly/dotnet-core/issues/390)) ([6c9675c](https://github.com/launchdarkly/dotnet-core/commit/6c9675cc034fe33c3d2a77445c99795cb8665c36))
+
+
+### Bug Fixes
+
+* Accept date-time values with 8 or 9 fractional digits in before and after clauses ([#431](https://github.com/launchdarkly/dotnet-core/issues/431)) ([ed6b808](https://github.com/launchdarkly/dotnet-core/commit/ed6b8082a829e2a64740e8ca5b897ab8fe95bc88))
+* Clear empty FDv2 selectors in the server SDK ([#432](https://github.com/launchdarkly/dotnet-core/issues/432)) ([04ce2a2](https://github.com/launchdarkly/dotnet-core/commit/04ce2a23c09190390ac43e9ae4c2b7f14acb5b00))
+* Fall through to the next FDv2 initializer when a polling response has no events ([#433](https://github.com/launchdarkly/dotnet-core/issues/433)) ([a78532e](https://github.com/launchdarkly/dotnet-core/commit/a78532eafa808d58edc6bd4d8b4e33f6bc8f1c9b))
+* Keep file data and overrides through an in-place rewrite of their files ([#394](https://github.com/launchdarkly/dotnet-core/issues/394)) ([ba0281c](https://github.com/launchdarkly/dotnet-core/commit/ba0281c78167a179520446146e3afca627a1da04))
+* Prevent flags in a persistent store from becoming available to mobile keys ([#434](https://github.com/launchdarkly/dotnet-core/issues/434)) ([b219c4f](https://github.com/launchdarkly/dotnet-core/commit/b219c4f218e2a3930922d00af8e14a0a54c7d5e6))
+* Reject an override snapshot that contains a deleted flag or segment ([#404](https://github.com/launchdarkly/dotnet-core/issues/404)) ([338d974](https://github.com/launchdarkly/dotnet-core/commit/338d974edc95340d67ae5a61ccb1077b8e6511ea))
+* Report changes to the files of directories that have no watch ([#396](https://github.com/launchdarkly/dotnet-core/issues/396)) ([ce65b56](https://github.com/launchdarkly/dotnet-core/commit/ce65b568a1fd74a29a9b6d389ecf74c44617ecae))
+
 ## [9.0.0-alpha.2](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v9.0.0-alpha.1...LaunchDarkly.ServerSdk-v9.0.0-alpha.2) (2026-11-06)
 
 

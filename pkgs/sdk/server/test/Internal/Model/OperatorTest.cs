@@ -25,6 +25,30 @@ namespace LaunchDarkly.Sdk.Server.Internal.Model
             Assert.Equal(expectedDateTime, actualDateTime);
         }
 
+        [Theory]
+        [InlineData("1970-01-01T00:00:01.1Z", 1_000_000)]
+        [InlineData("1970-01-01T00:00:01.123Z", 1_230_000)]
+        [InlineData("1970-01-01T00:00:01.1234567Z", 1_234_567)]
+        [InlineData("1970-01-01T00:00:01.12345678Z", 1_234_567)]
+        [InlineData("1970-01-01T00:00:01.123456789Z", 1_234_567)]
+        [InlineData("1970-01-01T00:00:01.999999999Z", 9_999_999)]
+        [InlineData("1970-01-01T00:00:01.123456789+00:00", 1_234_567)]
+        public void CanParseFractionalSecondsUpToNineDigits(string timestamp, long fractionTicks)
+        {
+            var actualDateTime = Operator.ValueToDate(LdValue.Of(timestamp));
+            var expectedDateTime = new DateTime(1970, 1, 1, 0, 0, 1, DateTimeKind.Utc).AddTicks(fractionTicks);
+            Assert.Equal(expectedDateTime, actualDateTime);
+        }
+
+        [Theory]
+        [InlineData("1970-01-01T00:00:01.0000000000Z")]
+        [InlineData("1970-01-01T00:00:01.1234567891Z")]
+        [InlineData("1970-01-01T00:00:01.123456789012-01:00")]
+        public void CannotParseMoreThanNineFractionalDigits(string timestamp)
+        {
+            Assert.Null(Operator.ValueToDate(LdValue.Of(timestamp)));
+        }
+
         [Fact]
         public void CanParseUnixMillis()
         {

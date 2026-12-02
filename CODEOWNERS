@@ -1,2 +1,5 @@
 # Repository Maintainers
 * @launchdarkly/team-sdk-net
+
+/pkgs/sdk/server-ai/ @launchdarkly/team-sdk-net @launchdarkly/team-ai-agents
+/.github/workflows/sdk-server-ai-ci.yml @launchdarkly/team-sdk-net @launchdarkly/team-ai-agents

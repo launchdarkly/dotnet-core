@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using LaunchDarkly.Logging;
 using LaunchDarkly.Sdk.Server.Interfaces;
@@ -1378,6 +1379,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             mockActionable.Reset();
 
             // Test 2: Valid state should trigger recovery after timeout (when not at first)
+            // Each activation of a source gets a new applier, and an applier does not act after it moves the
+            // composite, so each case uses a new applier.
+            applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, fallbackTimeout, recoveryTimeout);
             mockActionable.SetIsAtFirst(false);
             applier.UpdateStatus(DataSourceState.Valid, null);
 
@@ -1395,6 +1400,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             mockActionable.Reset();
 
             // Test 3: Valid state when IsAtFirst() returns true should NOT trigger recovery
+            applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, fallbackTimeout, recoveryTimeout);
             mockActionable.SetIsAtFirst(true);
             applier.UpdateStatus(DataSourceState.Valid, null);
 
@@ -1441,7 +1448,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             await WaitForCall(mockActionable, "StartCurrent");
             Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
                 mockActionable.CallSequence);
-            AssertLogMessageRegex(true, LogLevel.Warn,
+            AssertLogMessageRegex(true, LogLevel.Info,
                 ".*Current data source has not provided data within.*falling back to next source.*");
         }
 
@@ -1509,6 +1516,152 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Assert.Equal(1, mockActionable.GoToNextCallCount);
         }
 
+        [Fact]
+        public async Task StartupFallbackKeepsTheSourceRunningWhenNoOtherSourceRemains()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetHasOtherSource(false);
+            var applier = MakeApplierWithStartupFallback(mockActionable, () => false, TimeSpan.FromMilliseconds(20));
+
+            // Wait for the startup timeout to look for another source. Apply takes the applier's lock, so it
+            // returns after the startup timeout has finished.
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (mockActionable.HasOtherSourceCallCount == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            applier.Apply(new ChangeSet<ItemDescriptor>(ChangeSetType.Full, Selector.Make(1, "state"),
+                new List<KeyValuePair<DataKind, KeyedItems<ItemDescriptor>>>(), null));
+
+            // The only source keeps running.
+            Assert.Equal(1, mockActionable.HasOtherSourceCallCount);
+            Assert.Empty(mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task ApplierIgnoresStatusesFromItsSourceAfterTheStartupFallback()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            var applier = MakeApplierWithStartupFallback(mockActionable, () => false, TimeSpan.FromMilliseconds(20));
+            await WaitForCall(mockActionable, "StartCurrent");
+
+            // The old source reports a non-recoverable error before the composite disconnects it.
+            applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
+
+            // The applier has already moved the composite, so it does not block or move it again.
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public void ApplierIgnoresStatusesFromItsSourceAfterItFallsBackOnOff()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromHours(1), TimeSpan.FromHours(1));
+
+            applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(503, true));
+            applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
+
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task ApplierIgnoresStatusesFromItsSourceAfterTheInterruptedFallback()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMilliseconds(20), TimeSpan.FromHours(1));
+
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+            await WaitForCall(mockActionable, "StartCurrent");
+            applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
+
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task ApplierIgnoresStatusesFromItsSourceAfterTheRecovery()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetIsAtFirst(false);
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(20));
+
+            applier.UpdateStatus(DataSourceState.Valid, null);
+            await WaitForCall(mockActionable, "StartCurrent");
+            applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
+
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToFirst", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        private static ChangeSet<ItemDescriptor> EmptyFullChangeSet() =>
+            new ChangeSet<ItemDescriptor>(ChangeSetType.Full, Selector.Make(1, "state"),
+                new List<KeyValuePair<DataKind, KeyedItems<ItemDescriptor>>>(), null);
+
+        private static async Task<bool> StartWithTimeout(IDataSource dataSource)
+        {
+            var startTask = dataSource.Start();
+            var completed = await Task.WhenAny(startTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(completed == startTask, "timed out waiting for the data source to start");
+            return await startTask;
+        }
+
+        [Fact]
+        public async Task SilentSynchronizerFallsBackToTheNextSynchronizerBeforeDataIsApplied()
+        {
+            var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
+            SourceFactory silentFactory = (updatesSink) => new MockDataSourceWithInit(() => Task.CompletedTask);
+            SourceFactory dataFactory = (updatesSink) => new MockDataSourceWithInit(() =>
+            {
+                updatesSink.Apply(EmptyFullChangeSet());
+                return Task.CompletedTask;
+            });
+
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(capturingSink, new List<SourceFactory>(),
+                new List<SourceFactory> { silentFactory, dataFactory }, new List<SourceFactory>(), TestLogger,
+                TimeSpan.FromMilliseconds(100));
+
+            // The first synchronizer never provides data, and the second one does.
+            Assert.True(await StartWithTimeout(dataSource));
+            dataSource.Dispose();
+        }
+
+        [Fact]
+        public async Task OnlyRemainingSynchronizerKeepsRunningUntilItProvidesData()
+        {
+            var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
+            SourceFactory blockedFactory = (updatesSink) => new MockDataSourceWithInit(() =>
+            {
+                updatesSink.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
+                return Task.CompletedTask;
+            });
+            var slowBuilds = 0;
+            SourceFactory slowFactory = (updatesSink) =>
+            {
+                Interlocked.Increment(ref slowBuilds);
+                return new MockDataSourceWithInit(async () =>
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(1500));
+                    updatesSink.Apply(EmptyFullChangeSet());
+                });
+            };
+
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(capturingSink, new List<SourceFactory>(),
+                new List<SourceFactory> { blockedFactory, slowFactory }, new List<SourceFactory>(), TestLogger,
+                TimeSpan.FromMilliseconds(500));
+
+            // The first synchronizer is blocked. The second provides data after three startup timeouts.
+            Assert.True(await StartWithTimeout(dataSource));
+            dataSource.Dispose();
+
+            // With no other synchronizer left, the second one was not restarted.
+            Assert.Equal(1, Volatile.Read(ref slowBuilds));
+        }
+
         // The action appliers call this from their own tasks while the test thread reads it, so every
         // call is recorded under a lock, and the properties are read from the recorded calls.
         private class MockCompositeSourceActionable : ICompositeSourceActionable
@@ -1517,6 +1670,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             private readonly List<string> _calls = new List<string>();
             private Predicate<CompositeEntryKind> _lastBlockAllPredicate;
             private bool _isAtFirst = false;
+            private bool _hasOtherSource = true;
+            private int _hasOtherSourceCallCount;
 
             public bool DisposeCurrentCalled => CallCount(nameof(DisposeCurrent)) > 0;
             public bool GoToNextCalled => CallCount(nameof(GoToNext)) > 0;
@@ -1583,6 +1738,28 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     _isAtFirst = value;
                 }
+            }
+
+            public bool HasOtherSource()
+            {
+                lock (_lock)
+                {
+                    _hasOtherSourceCallCount++;
+                    return _hasOtherSource;
+                }
+            }
+
+            public void SetHasOtherSource(bool value)
+            {
+                lock (_lock)
+                {
+                    _hasOtherSource = value;
+                }
+            }
+
+            public int HasOtherSourceCallCount
+            {
+                get { lock (_lock) { return _hasOtherSourceCallCount; } }
             }
 
             public void BlockAll(Predicate<CompositeEntryKind> kindMatches)

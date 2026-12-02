@@ -504,6 +504,42 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             compositeSource.Dispose();
         }
 
+        [Fact]
+        public async Task HasOtherSourceReportsWhetherAnotherSourceCanTakeOver()
+        {
+            SourceFactory validSourceFactory = (updatesSink) =>
+            {
+                var source = new MockDataSourceWithStatusSequence(
+                    new[] { DataSourceState.Initializing, DataSourceState.Valid });
+                source.UpdateSink = updatesSink;
+                return source;
+            };
+            ActionApplierFactory actionApplierFactory = (actionable) => new MockActionApplier(actionable);
+
+            var singleSource = new CompositeSource("single", new CapturingDataSourceUpdatesWithHeaders(),
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (validSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2)
+                }, TestLogger);
+            var twoSources = new CompositeSource("two", new CapturingDataSourceUpdatesWithHeaders(),
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (validSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2),
+                    (validSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2)
+                }, TestLogger);
+
+            Assert.True(await singleSource.Start());
+            Assert.True(await twoSources.Start());
+
+            Assert.False(singleSource.HasOtherSource());
+            Assert.True(twoSources.HasOtherSource());
+
+            // A disposed composite source has no source to move to.
+            twoSources.Dispose();
+            Assert.False(twoSources.HasOtherSource());
+            singleSource.Dispose();
+        }
+
         private void WaitForStatus(CapturingDataSourceUpdatesWithHeaders sink, DataSourceState state,
             TimeSpan? timeout = null)
         {

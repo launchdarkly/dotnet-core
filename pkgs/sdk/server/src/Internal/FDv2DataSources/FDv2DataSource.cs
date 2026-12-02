@@ -23,13 +23,17 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// <param name="synchronizers">List of data source factories used for synchronization</param>
         /// <param name="fdv1Synchronizers">List of data source factories used for FDv1 synchronization if fallback to FDv1 occurs</param>
         /// <param name="logger">the logger instance to use</param>
+        /// <param name="startupFallbackTimeout">how long a synchronizer may go without providing data, before any
+        /// data has been applied, before the data source falls back to the next synchronizer; null for the
+        /// default of 10 seconds</param>
         /// <returns>a new data source instance</returns>
         public static IDataSource CreateFDv2DataSource(
             IDataSourceUpdatesV2 updatesSink,
             IList<SourceFactory> initializers,
             IList<SourceFactory> synchronizers,
             IList<SourceFactory> fdv1Synchronizers,
-            Logger logger)
+            Logger logger,
+            TimeSpan? startupFallbackTimeout = null)
         {
             var sublogger = logger.SubLogger(LogNames.FDv2DataSourceSubLog);
 
@@ -45,11 +49,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger);
 
             // Before any data has been applied, a synchronizer that stays silent is abandoned after a short
-            // startup timeout, as long as there is another synchronizer to fall back to.
+            // startup timeout, if another synchronizer can take over.
             var dataAppliedObserver = new DataAppliedObserver();
             ActionApplierFactory synchronizerApplierFactory = synchronizers != null && synchronizers.Count > 1
                 ? (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger,
-                    () => dataAppliedObserver.DataApplied)
+                    () => dataAppliedObserver.DataApplied,
+                    startupFallbackTimeout ?? ActionApplierTimedFallbackAndRecovery.DefaultStartupFallbackTimeout)
                 : timedFallbackAndRecoveryApplierFactory;
 
             // The FDv1 fallback applier is phase-agnostic: when the directive is observed it
@@ -212,9 +217,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             private readonly TimeSpan _validRecoveryTimeout;
             private readonly TimeSpan _startupFallbackTimeout;
             private readonly Func<bool> _hasDataBeenApplied;
+            // True after this applier moves the composite to another source. Statuses that its source
+            // reports after that are ignored.
+            private bool _retired;
             private static readonly TimeSpan DefaultInterruptedFallbackTimeout = TimeSpan.FromMinutes(2);
             private static readonly TimeSpan DefaultValidRecoveryTimeout = TimeSpan.FromMinutes(5);
-            private static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
+            internal static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
 
             public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger)
                 : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout)
@@ -224,9 +232,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // hasDataBeenApplied reports whether the data system has applied any data. While it has not, the
             // current source is abandoned if it provides no data within the startup timeout.
             public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
-                Func<bool> hasDataBeenApplied)
+                Func<bool> hasDataBeenApplied, TimeSpan startupFallbackTimeout)
                 : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout,
-                    hasDataBeenApplied, DefaultStartupFallbackTimeout)
+                    hasDataBeenApplied, startupFallbackTimeout)
             {
             }
 
@@ -280,7 +288,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         _startupFallbackCanceller.Dispose();
                         _startupFallbackCanceller = null;
 
-                        if (_hasDataBeenApplied())
+                        // With no other source, the current source keeps running.
+                        if (_hasDataBeenApplied() || !_actionable.HasOtherSource())
                         {
                             return;
                         }
@@ -288,8 +297,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         CancelPendingFallbackTask();
                         CancelPendingRecoveryTask();
 
-                        _log.Warn("Current data source has not provided data within {0} seconds of starting, falling back to next source.", _startupFallbackTimeout.TotalSeconds);
+                        _log.Info("Current data source has not provided data within {0} seconds of starting, falling back to next source.", _startupFallbackTimeout.TotalSeconds);
 
+                        _retired = true;
                         _actionable.DisposeCurrent();
                         _actionable.GoToNext();
                         _actionable.StartCurrent();
@@ -305,11 +315,21 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 // disposes us.
                 if (newError?.FDv1Fallback == true)
                 {
+                    lock (_lock)
+                    {
+                        _retired = true;
+                        CancelPendingStartupFallback();
+                    }
                     return;
                 }
 
                 lock (_lock)
                 {
+                    if (_retired)
+                    {
+                        return;
+                    }
+
                     // A source that is valid no longer needs the startup fallback, and one that is off falls
                     // back below.
                     if (newState == DataSourceState.Valid || newState == DataSourceState.Off)
@@ -336,6 +356,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         {
                             _actionable.BlockCurrent();
                         }
+                        _retired = true;
                         _actionable.DisposeCurrent();
                         _actionable.GoToNext();
                         _actionable.StartCurrent();
@@ -375,6 +396,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                                     _log.Warn("Current data source has been interrupted for more than {0} minutes, falling back to next source.", _interruptedFallbackTimeout.TotalMinutes);
 
                                     // Do the fallback: dispose current, go to next, start current
+                                    _retired = true;
                                     _actionable.DisposeCurrent();
                                     _actionable.GoToNext();
                                     _actionable.StartCurrent();
@@ -425,6 +447,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                                     _log.Info("Current data source has been valid for more than {0} minutes, recovering to primary source.", _validRecoveryTimeout.TotalMinutes);
 
                                     // Do the recovery: dispose current, go to first, start current
+                                    _retired = true;
                                     _actionable.DisposeCurrent();
                                     _actionable.GoToFirst();
                                     _actionable.StartCurrent();
@@ -484,6 +507,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 // Data from the source ends its startup timeout; otherwise only status matters
                 lock (_lock)
                 {
+                    if (_retired)
+                    {
+                        return;
+                    }
                     CancelPendingStartupFallback();
                 }
             }

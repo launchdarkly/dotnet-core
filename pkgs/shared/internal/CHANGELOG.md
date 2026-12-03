@@ -2,6 +2,13 @@
 
 All notable changes to `LaunchDarkly.InternalSdk` will be documented in this file. For full release notes for the projects that depend on this project, see their respective changelogs. This file describes changes only to the common code. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [3.12.0](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.InternalSdk-v3.11.1...LaunchDarkly.InternalSdk-v3.12.0) (2026-12-03)
+
+
+### Features
+
+* add event-delivery cooldown to the event processor ([#430](https://github.com/launchdarkly/dotnet-core/issues/430)) ([f700d20](https://github.com/launchdarkly/dotnet-core/commit/f700d20f854a5e4fbeb737113e8d103a31ba7f6b))
+
 ## [3.11.1](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.InternalSdk-v3.11.0...LaunchDarkly.InternalSdk-v3.11.1) (2026-09-30)
 
 

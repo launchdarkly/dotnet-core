@@ -169,10 +169,22 @@ namespace LaunchDarkly.Sdk.Internal.Events
             await WithServerAndSender(Handlers.Status(status), async (server, es) =>
             {
                 var result = await es.SendEventDataAsync(EventDataKind.AnalyticsEvents, FakeDataBytes, 1);
-                Assert.Equal(DeliveryStatus.FailedAndMustShutDown, result.Status);
+                Assert.Equal(DeliveryStatus.FailedUnexpectedly, result.Status);
                 Assert.Null(result.TimeFromServer);
 
                 var request = server.Recorder.RequireRequest();
+                server.Recorder.RequireNoRequests(TimeSpan.FromMilliseconds(100));
+            });
+
+        [Fact]
+        public async void PayloadTooLargeIsDroppedWithoutRetryAndIsNotUnexpected() =>
+            await WithServerAndSender(Handlers.Status(413), async (server, es) =>
+            {
+                var result = await es.SendEventDataAsync(EventDataKind.AnalyticsEvents, FakeDataBytes, 1);
+                Assert.Equal(DeliveryStatus.Failed, result.Status);
+                Assert.Null(result.TimeFromServer);
+
+                server.Recorder.RequireRequest();
                 server.Recorder.RequireNoRequests(TimeSpan.FromMilliseconds(100));
             });
     }

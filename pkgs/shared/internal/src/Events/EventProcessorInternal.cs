@@ -103,6 +103,7 @@ namespace LaunchDarkly.Sdk.Internal.Events
         {
             internal object[] Events { get; set; }
             internal IReadOnlyList<EventSummary> Summaries { get; set; }
+            internal DeliveryCooldownTracker.WindowToken Token { get; set; }
         }
 
         internal sealed class EventBuffer
@@ -170,8 +171,9 @@ namespace LaunchDarkly.Sdk.Internal.Events
         private readonly Action _testActionOnDiagnosticSend;
         private readonly IEventSender _eventSender;
         private readonly Logger _logger;
+        private readonly BlockingCollection<IEventMessage> _messageQueue;
+        private readonly DeliveryCooldownTracker _cooldown;
         private long _lastKnownPastTime;
-        private volatile bool _disabled;
 
         #endregion
 
@@ -194,6 +196,8 @@ namespace LaunchDarkly.Sdk.Internal.Events
             _flushWorkersCounter = new CountdownEvent(1);
             _eventSender = eventSender;
             _logger = logger;
+            _messageQueue = messageQueue;
+            _cooldown = new DeliveryCooldownTracker(config.CooldownClockMillis);
 
             EventBuffer buffer = new EventBuffer(config.EventCapacity > 0 ? config.EventCapacity : 1,
                 config.PerContextSummaries, _diagnosticStore, _logger);
@@ -290,11 +294,6 @@ namespace LaunchDarkly.Sdk.Internal.Events
 
         private void ProcessEvent(object e, EventBuffer buffer)
         {
-            if (_disabled)
-            {
-                return;
-            }
-
             // Decide whether to add the event to the payload. Feature events may be added twice, once for
             // the event (if tracked) and once for debugging.
             bool willAddFullEvent = true;
@@ -383,12 +382,26 @@ namespace LaunchDarkly.Sdk.Internal.Events
         // Grabs a snapshot of the current internal state, and starts a new task to send it to the server.
         private void StartFlush(EventBuffer buffer, SynchronousMessage message)
         {
-            if (_disabled)
+            // The cooldown check and the token issue are one atomic step, so a window opening
+            // concurrently on a flush worker either diverts this flush to the discard path or makes
+            // the dispatched payload's token stale.
+            var token = _cooldown.BeginDeliveryUnlessInCooldown();
+            if (token is null)
             {
-                message.Completed();
+                try
+                {
+                    DiscardPayloadInCooldown(buffer);
+                }
+                finally
+                {
+                    // Complete the message even if the discard throws, so a caller waiting on the
+                    // flush is never left blocked.
+                    message.Completed();
+                }
                 return;
             }
             FlushPayload payload = buffer.GetPayload();
+            payload.Token = token;
             if (_diagnosticStore != null)
             {
                 _diagnosticStore.RecordEventsInBatch(payload.Events.Length);
@@ -430,6 +443,54 @@ namespace LaunchDarkly.Sdk.Internal.Events
             }
         }
 
+        // While a window is open, a flush of any kind is a no-op that behaves exactly as if the batch
+        // had been sent and the service had refused it: the buffered events are disposed of, and any
+        // context introductions they carried are forgotten so a later payload can introduce those
+        // contexts again. Only the network attempt and the serialization work are skipped.
+        private void DiscardPayloadInCooldown(EventBuffer buffer)
+        {
+            FlushPayload payload = buffer.GetPayload();
+            buffer.Clear();
+            int eventCount = payload.Events.Length;
+            foreach (var summary in payload.Summaries)
+            {
+                if (!summary.Empty)
+                {
+                    eventCount++;
+                }
+            }
+            // No batch reached the service, so the diagnostic batch-size stat must not report one.
+            _diagnosticStore?.RecordEventsInBatch(0);
+            if (eventCount == 0)
+            {
+                return;
+            }
+            bool hadContextIntroductions = false;
+            foreach (var e in payload.Events)
+            {
+                if (e is IndexEvent || e is IdentifyEvent)
+                {
+                    hadContextIntroductions = true;
+                    break;
+                }
+            }
+            if (hadContextIntroductions)
+            {
+                _contextDeduplicator?.Flush();
+            }
+            long remainingSeconds = Math.Max(1, (long)Math.Ceiling(_cooldown.Remaining().TotalSeconds));
+            if (_cooldown.TakeDiscardWarning())
+            {
+                _logger.Warn("Discarded {0} events: event delivery is cooling down for another {1} seconds",
+                    eventCount, remainingSeconds);
+            }
+            else
+            {
+                _logger.Debug("Discarded {0} events: event delivery is cooling down for another {1} seconds",
+                    eventCount, remainingSeconds);
+            }
+        }
+
         private async Task FlushEventsAsync(FlushPayload payload)
         {
             EventOutputFormatter formatter = new EventOutputFormatter(_config);
@@ -442,19 +503,71 @@ namespace LaunchDarkly.Sdk.Internal.Events
             catch (Exception e)
             {
                 LogHelpers.LogException(_logger, "Error preparing events, will not send", e);
+                // The batch was lost, so this counts as an ordinary failure: it breaks the
+                // consecutive-success streak but cannot open a cooldown window.
+                _cooldown.RecordFailure(payload.Token);
                 return;
             }
 
-            var result = await _eventSender.SendEventDataAsync(EventDataKind.AnalyticsEvents,
-                jsonEvents, eventCount);
-            if (result.Status == DeliveryStatus.FailedAndMustShutDown)
+            EventSenderResult result;
+            try
             {
-                _disabled = true;
+                result = await _eventSender.SendEventDataAsync(EventDataKind.AnalyticsEvents,
+                    jsonEvents, eventCount);
+            }
+            catch (Exception e)
+            {
+                LogHelpers.LogException(_logger, "Unexpected error sending events", e);
+                _cooldown.RecordFailure(payload.Token);
+                return;
             }
             if (result.TimeFromServer.HasValue)
             {
                 Interlocked.Exchange(ref _lastKnownPastTime,
                     UnixMillisecondTime.FromDateTime(result.TimeFromServer.Value).Value);
+            }
+            switch (result.Status)
+            {
+                case DeliveryStatus.FailedUnexpectedly:
+                    NoteUnexpectedFailure(payload.Token);
+                    break;
+                case DeliveryStatus.Succeeded:
+                    if (_cooldown.RecordSuccess(payload.Token))
+                    {
+                        _logger.Info("Event delivery resumed after cooldown");
+                    }
+                    break;
+                default:
+                    _cooldown.RecordFailure(payload.Token);
+                    break;
+            }
+        }
+
+        private void NoteUnexpectedFailure(DeliveryCooldownTracker.WindowToken token)
+        {
+            var window = _cooldown.RecordUnexpectedFailure(token);
+            if (window > TimeSpan.Zero)
+            {
+                // The refused batch's index and identify events were lost with it, so flush the
+                // context keys: the next event for each context then carries an index event again.
+                // The deduplicator belongs to the main loop, so post the flush to it.
+                if (_contextDeduplicator != null)
+                {
+                    try
+                    {
+                        if (!_messageQueue.TryAdd(new FlushContextsMessage()))
+                        {
+                            _logger.Debug("Could not ask the event processor to flush context keys because its queue is full");
+                        }
+                    }
+                    catch (Exception e) when (e is InvalidOperationException || e is ObjectDisposedException)
+                    {
+                        // The processor is shutting down, so there is nothing left to deduplicate.
+                    }
+                }
+                _logger.Error("Event delivery failed with an unexpected error;" +
+                    " event delivery will not be attempted for the next {0} seconds",
+                    (long)window.TotalSeconds);
             }
         }
 

@@ -459,12 +459,12 @@ namespace LaunchDarkly.Sdk.Internal.Events
                     eventCount++;
                 }
             }
+            // No batch reached the service, so the diagnostic batch-size stat must not report one.
+            _diagnosticStore?.RecordEventsInBatch(0);
             if (eventCount == 0)
             {
                 return;
             }
-            // No batch reached the service, so the diagnostic batch-size stat must not report one.
-            _diagnosticStore?.RecordEventsInBatch(0);
             bool hadContextIntroductions = false;
             foreach (var e in payload.Events)
             {

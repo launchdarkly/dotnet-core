@@ -843,6 +843,32 @@ namespace LaunchDarkly.Sdk.Internal.Events
         }
 
         [Fact]
+        public void EmptyInWindowFlushReportsNoBatchToDiagnostics()
+        {
+            var mockSender = MakeMockSender();
+            var captured = EventCapture.From(mockSender,
+                new EventSenderResult(DeliveryStatus.FailedUnexpectedly, null));
+            EventCapture.DiagnosticsFrom(mockSender);
+            var mockDiagnosticStore = MakeDiagnosticStore(null, null,
+                new DiagnosticEvent(LdValue.BuildObject().Add("stats", "testValue").Build()));
+
+            using (var ep = MakeProcessor(_config, mockSender, mockDiagnosticStore.Object, null, new CountdownEvent(1)))
+            {
+                RecordIdentify(ep, _fixedTimestamp, _context);
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.AwaitPayload();
+                mockDiagnosticStore.Verify(d => d.RecordEventsInBatch(1), Times.Once());
+
+                // Nothing was recorded during the window, so the flush has nothing to discard, but the
+                // stat must stop reporting the refused batch's size.
+                Assert.True(ep.FlushAndWait(TimeSpan.FromSeconds(5)));
+                captured.ExpectNoMorePayloads();
+
+                mockDiagnosticStore.Verify(d => d.RecordEventsInBatch(0), Times.Once());
+            }
+        }
+
+        [Fact]
         public void InWindowFlushCompletesEvenIfDiscardThrows()
         {
             var mockSender = MakeMockSender();

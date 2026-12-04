@@ -50,6 +50,7 @@ namespace TestService
             "flag-value-change-listeners",
             "client-prereq-events",
             "diagnostic-events",
+            "event-delivery-cooldown",
             "fdv1-fallback",
             "instance-id",
             "retry-conformance-fdv1-streaming",

@@ -1,5 +1,17 @@
 # Changelog
 
+## [8.19.0](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v8.18.0...LaunchDarkly.ServerSdk-v8.19.0) (2026-12-04)
+
+
+### Features
+
+* adopt the event-delivery cooldown from LaunchDarkly.InternalSdk 3.12.0 ([#436](https://github.com/launchdarkly/dotnet-core/issues/436)) ([b60a915](https://github.com/launchdarkly/dotnet-core/commit/b60a915312e2b708b3bdf2feb539d95292dd61c8))
+
+
+### Bug Fixes
+
+* Accept date-time values with 8 or 9 fractional digits in before and after clauses ([#428](https://github.com/launchdarkly/dotnet-core/issues/428)) ([a710bbb](https://github.com/launchdarkly/dotnet-core/commit/a710bbbdaec0a2484ea54d0e18f046f2d869108d))
+
 ## [8.18.0](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v8.17.2...LaunchDarkly.ServerSdk-v8.18.0) (2026-11-30)
 
 

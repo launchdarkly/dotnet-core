@@ -102,6 +102,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                             throw new UnsuccessfulResponseException((int)response.StatusCode, response.Headers);
                         }
 
+                        var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                        _log.Debug("Received FDv2 polling response");
+
+                        // Parse the response which contains an "events" array
+                        var events = FDv2Event.DeserializeEventsArray(content, _jsonOptions);
+
+                        // Only store the ETag once the body has been parsed: if it can't be used, we must not
+                        // send its ETag back, or the server could answer 304 and we would never receive the data.
                         lock (_etags)
                         {
                             if (response.Headers.ETag != null)
@@ -113,13 +122,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                                 _etags.Remove(requestUri);
                             }
                         }
-
-                        var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-
-                        _log.Debug("Received FDv2 polling response");
-
-                        // Parse the response which contains an "events" array
-                        var events = FDv2Event.DeserializeEventsArray(content, _jsonOptions);
 
                         var headers = response.Headers
                             .Select(h => new KeyValuePair<string, IEnumerable<string>>(h.Key, h.Value))

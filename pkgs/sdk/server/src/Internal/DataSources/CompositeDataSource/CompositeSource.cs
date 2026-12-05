@@ -426,6 +426,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
         }
 
+        public bool HasOtherSource()
+        {
+            lock (_lock)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                var currentIsListed = _currentEntry != default && _sourcesList.IndexOf(_currentEntry) >= 0;
+                return _sourcesList.Length > (currentIsListed ? 1 : 0);
+            }
+        }
+
         public void BlockCurrent()
         {
             if (_disposed)

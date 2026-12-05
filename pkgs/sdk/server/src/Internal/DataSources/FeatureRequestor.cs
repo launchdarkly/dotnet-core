@@ -17,7 +17,7 @@ using static LaunchDarkly.Sdk.Server.Subsystems.DataStoreTypes;
 
 namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 {
-    using BytesWithHeaders = Tuple<byte[], IEnumerable<KeyValuePair<string, IEnumerable<string>>>>;
+    using DataWithHeaders = Tuple<FullDataSet<ItemDescriptor>, IEnumerable<KeyValuePair<string, IEnumerable<string>>>>;
 
     internal class FeatureRequestor : IFeatureRequestor
     {
@@ -60,7 +60,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             {
                 return null;
             }
-            var data = ParseAllData(res.Item1);
+            var data = res.Item1;
             Func<DataKind, int> countItems = kind =>
                 data.Data.FirstOrDefault(kv => kv.Key == kind).Value.Items?.Count() ?? 0;
             _log.Debug("Get all returned {0} feature flags and {1} segments",
@@ -74,7 +74,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             return StreamProcessorEvents.ParseFullDataset(ref r);
         }
 
-        private async Task<BytesWithHeaders> GetAsync(Uri path)
+        private async Task<DataWithHeaders> GetAsync(Uri path)
         {
             _log.Debug("Getting flags with uri: {0}", path.AbsoluteUri);
             var request = new HttpRequestMessage(HttpMethod.Get, path);
@@ -103,6 +103,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                         {
                             throw new UnsuccessfulResponseException((int)response.StatusCode);
                         }
+                        var content = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                        // Parse before storing the ETag: if the body can't be used, we must not send its ETag
+                        // back, or the server could answer 304 and we would never receive the data.
+                        var data = ParseAllData(content.Length == 0 ? null : content);
                         lock (_etags)
                         {
                             if (response.Headers.ETag != null)
@@ -114,8 +118,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                                 _etags.Remove(path);
                             }
                         }
-                        var content = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                        return new BytesWithHeaders(content.Length == 0 ? null : content, response.Headers);
+                        return new DataWithHeaders(data, response.Headers);
                     }
                 }
                 catch (TaskCanceledException tce)

@@ -52,6 +52,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             var initializationTracker =
                 new InitializationTracker(Any(initializers), Any(synchronizers), Any(fdv1Synchronizers));
+
+            // FDv2 synchronizers also fall back when the data system has no data 10 seconds after
+            // the synchronizer starts (SSFDV2 1.2). Without this, a synchronizer whose connection
+            // hangs during startup is retried forever and never yields to the next one.
+            ActionApplierFactory synchronizerApplierFactory =
+                (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger,
+                    () => initializationTracker.HasData);
+
             var initializationObserver =
                 new InitializationObserver(initializationTracker, DataSourceCategory.Initializers);
             var synchronizationObserver =
@@ -99,7 +107,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         for (int i = 0; i < synchronizers.Count; i++)
                         {
                             synchronizersFactoryTuples.Add((synchronizers[i],
-                                timedFallbackAndRecoveryApplierFactory,
+                                synchronizerApplierFactory,
                                 CompositeEntryKind.FDv2));
                         }
 
@@ -197,22 +205,110 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             private CancellationTokenSource _fallbackCanceller;
             private Task _recoveryTask;
             private CancellationTokenSource _recoveryCanceller;
+            private CancellationTokenSource _startupFallbackCanceller;
             private readonly TimeSpan _interruptedFallbackTimeout;
             private readonly TimeSpan _validRecoveryTimeout;
+            private readonly TimeSpan _startupFallbackTimeout;
+            private readonly Func<bool> _dataSystemHasData;
             private static readonly TimeSpan DefaultInterruptedFallbackTimeout = TimeSpan.FromMinutes(2);
             private static readonly TimeSpan DefaultValidRecoveryTimeout = TimeSpan.FromMinutes(5);
+            private static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
 
             public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger)
                 : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout)
             {
             }
 
+            /// <summary>
+            /// Creates an applier that also falls back when the data system still has no data
+            /// 10 seconds after this applier's source was created.
+            /// </summary>
+            /// <param name="actionable">the composite to act on</param>
+            /// <param name="logger">the logger</param>
+            /// <param name="dataSystemHasData">reports whether the data system has received any data</param>
+            public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
+                Func<bool> dataSystemHasData)
+                : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout,
+                    DefaultStartupFallbackTimeout, dataSystemHasData)
+            {
+            }
+
             internal ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger, TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout)
+                : this(actionable, logger, interruptedFallbackTimeout, validRecoveryTimeout, TimeSpan.Zero, null)
+            {
+            }
+
+            // dataSystemHasData reports whether the data system has received any data; null
+            // disables the startup fallback.
+            internal ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
+                TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout,
+                TimeSpan startupFallbackTimeout, Func<bool> dataSystemHasData)
             {
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
                 _log = logger ?? throw new ArgumentNullException(nameof(logger));
                 _interruptedFallbackTimeout = interruptedFallbackTimeout;
                 _validRecoveryTimeout = validRecoveryTimeout;
+                _startupFallbackTimeout = startupFallbackTimeout;
+                _dataSystemHasData = dataSystemHasData;
+
+                // The composite creates one applier per source, just before it starts that source,
+                // so the startup window is measured from here.
+                if (_dataSystemHasData != null && !_dataSystemHasData())
+                {
+                    ScheduleStartupFallback();
+                }
+            }
+
+            private void ScheduleStartupFallback()
+            {
+                _startupFallbackCanceller = new CancellationTokenSource();
+                var cancellationToken = _startupFallbackCanceller.Token;
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(_startupFallbackTimeout, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    lock (_lock)
+                    {
+                        // Data can arrive from any source, including an initializer, after the
+                        // timer was scheduled. Only a data system that is still empty falls back.
+                        if (cancellationToken.IsCancellationRequested || _dataSystemHasData())
+                        {
+                            return;
+                        }
+
+                        CancelPendingStartupFallback();
+
+                        // This source is being replaced, so its other timers must not act on
+                        // whichever source replaces it.
+                        CancelPendingFallbackTask();
+                        CancelPendingRecoveryTask();
+
+                        _log.Warn("Current data source did not initialize within {0} seconds, falling back to next source.",
+                            _startupFallbackTimeout.TotalSeconds);
+
+                        _actionable.DisposeCurrent();
+                        _actionable.GoToNext();
+                        _actionable.StartCurrent();
+                    }
+                });
+            }
+
+            private void CancelPendingStartupFallback()
+            {
+                if (_startupFallbackCanceller != null)
+                {
+                    _startupFallbackCanceller.Cancel();
+                    _startupFallbackCanceller.Dispose();
+                    _startupFallbackCanceller = null;
+                }
             }
 
             public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
@@ -243,6 +339,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     // When a synchronizer reports it is off, fall back immediately
                     if (newState == DataSourceState.Off)
                     {
+                        CancelPendingStartupFallback();
                         if (newError != null && !newError.Value.Recoverable)
                         {
                             _actionable.BlockCurrent();
@@ -381,7 +478,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             public void Apply(ChangeSet<ItemDescriptor> changeSet)
             {
-                // apply does nothing wrt fallback and recovery, only status matters
+                // This source delivered data, so the data system is no longer starting up.
+                lock (_lock)
+                {
+                    CancelPendingStartupFallback();
+                }
             }
         }
 

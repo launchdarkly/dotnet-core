@@ -254,6 +254,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                             Shutdown(fallbackError);
                             return;
                         }
+
+                        // Report Valid to this source's own sink, as the polling source does. The
+                        // synchronizer fallback logic only sees this sink, so without it a stream
+                        // that recovers from Interrupted still falls back after 2 minutes, and a
+                        // fallback stream never recovers to the primary.
+                        _dataSourceUpdates.UpdateStatus(DataSourceState.Valid, null);
                     }
                     else
                     {

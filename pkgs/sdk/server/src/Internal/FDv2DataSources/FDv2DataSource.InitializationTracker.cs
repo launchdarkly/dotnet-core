@@ -130,6 +130,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             public Task<bool> Task => _taskCompletionSource.Task;
 
+            private volatile bool _hasData;
+
+            /// <summary>
+            /// True once any initializer or synchronizer has delivered data, whether or not the
+            /// data carried a selector.
+            /// </summary>
+            public bool HasData => _hasData;
+
             private void HandleRemainingSources()
             {
                 // We only consider fallback if we have transitioned to fallback.
@@ -253,6 +261,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             public void Apply(DataStoreTypes.ChangeSet<DataStoreTypes.ItemDescriptor> changeSet,
                 DataSourceCategory category)
             {
+                _hasData = true;
                 if (!changeSet.Selector.IsEmpty) DetermineState(Action.SelectorReceived);
 
                 DetermineState(Action.DataReceived);

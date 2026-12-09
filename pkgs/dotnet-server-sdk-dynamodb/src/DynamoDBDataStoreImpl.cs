@@ -111,11 +111,11 @@ namespace LaunchDarkly.Sdk.Server.Integrations
                 }
             }
 
+            await DynamoDBHelpers.BatchWriteRequestsAsync(_client, _tableName, requests);
+
             // Now set the special key that we check in initializedInternal()
             var initedItem = MakeKeysMap(InitedKey, InitedKey);
-            requests.Add(new WriteRequest(new PutRequest(initedItem)));
-
-            await DynamoDBHelpers.BatchWriteRequestsAsync(_client, _tableName, requests);
+            await _client.PutItemAsync(new PutItemRequest(_tableName, initedItem));
 
             _log.Info("Initialized data store with {0} items", numItems);
         }

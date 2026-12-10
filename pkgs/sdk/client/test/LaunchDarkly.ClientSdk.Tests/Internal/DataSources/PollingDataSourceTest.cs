@@ -192,6 +192,32 @@ namespace LaunchDarkly.Sdk.Client.Internal.DataSources
         }
 
         [Fact]
+        public void EtagIsNotStoredIfResponseCannotBeParsed()
+        {
+            var etag = @"""abc123"""; // note that etag strings must be quoted
+            var responses = Handlers.SequentialWithLastRepeating(
+                Handlers.Header("Etag", etag).Then(Handlers.BodyJson("{not valid json")),
+                PollingResponse(AllData)
+                );
+
+            using (var server = HttpServer.Start(responses))
+            {
+                using (var dataSource = MakeDataSource(server.Uri, BasicUser,
+                    c => c.DataSource(Components.PollingDataSource().PollIntervalNoMinimum(BriefInterval))))
+                {
+                    dataSource.Start();
+
+                    var req1 = server.Recorder.RequireRequest();
+                    var req2 = server.Recorder.RequireRequest();
+                    Assert.Null(req1.Headers.Get("If-None-Match"));
+                    // The first response was not applied, so its etag must not be sent back; otherwise the
+                    // server could answer 304 and the SDK would never receive the data.
+                    Assert.Null(req2.Headers.Get("If-None-Match"));
+                }
+            }
+        }
+
+        [Fact]
         public void InitIsNotRepeatedIfServerReturnsNotModifiedStatus()
         {
             var etag = @"""abc123"""; // note that etag strings must be quoted

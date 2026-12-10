@@ -20,7 +20,7 @@ jobs:
     # roughly an hour. A regression that stops retrying makes each scenario burn its
     # full timeout instead of returning early, so leave headroom -- while staying well
     # under the 6-hour default that would otherwise apply.
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v7
@@ -49,3 +49,16 @@ jobs:
           name: contract-test-service-log
           path: test-service.log
           if-no-files-found: warn
+
+  notify-failure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    needs: [nightly-contract-tests]
+    # always() keeps this job from being skipped when the tests fail. A timeout or a
+    # cancellation reports as something other than 'success', so this covers those too.
+    if: ${{ always() && needs.nightly-contract-tests.result != 'success' }}
+    steps:
+      - uses: launchdarkly/gh-actions/actions/notify-workflow-failure@notify-workflow-failure/v0
+        with:
+          token: ${{ secrets.SLACK_APP_TOKEN }}
+          channel: "#sdks-dotnet"

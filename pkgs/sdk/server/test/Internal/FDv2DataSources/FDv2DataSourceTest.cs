@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using LaunchDarkly.Logging;
 using LaunchDarkly.Sdk.Server.Interfaces;
@@ -1406,6 +1407,89 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Assert.False(mockActionable.GoToFirstCalled, "GoToFirst should not be called when already at first");
             Assert.False(mockActionable.StartCurrentCalled, "StartCurrent should not be called when already at first");
             Assert.False(mockActionable.GoToNextCalled, "GoToNext should not be called when already at first");
+        }
+
+        // A synchronizer that never delivers data, such as one whose connection hangs, must yield to
+        // the next synchronizer while the data system is still empty (SSFDV2 1.2).
+        [Fact]
+        public async Task StartupFallbackWhenDataSystemHasNoData()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+
+            new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(20), () => false);
+
+            await WaitForCall(mockActionable, nameof(MockCompositeSourceActionable.StartCurrent));
+
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+            AssertLogMessageRegex(true, LogLevel.Warn, ".*did not initialize within.*falling back to next source.*");
+        }
+
+        [Fact]
+        public async Task NoStartupFallbackWhenDataSystemAlreadyHasData()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+
+            new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(20), () => true);
+
+            await Task.Delay(TimeSpan.FromMilliseconds(100));
+
+            Assert.Empty(mockActionable.CallSequence);
+        }
+
+        // Data can come from another source, such as an initializer, after the synchronizer started.
+        [Fact]
+        public async Task NoStartupFallbackWhenDataArrivesBeforeTimeout()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            var hasData = false;
+
+            new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(50), () => Volatile.Read(ref hasData));
+            Volatile.Write(ref hasData, true);
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150));
+
+            Assert.Empty(mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task ApplyCancelsStartupFallback()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(50), () => false);
+            applier.Apply(new ChangeSet<ItemDescriptor>(ChangeSetType.Full, Selector.Empty,
+                new List<KeyValuePair<DataKind, KeyedItems<ItemDescriptor>>>(), null));
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150));
+
+            Assert.Empty(mockActionable.CallSequence);
+        }
+
+        // After the startup fallback replaces this source, its pending interrupted timer must not
+        // also fall back from the source that replaced it.
+        [Fact]
+        public async Task StartupFallbackCancelsPendingInterruptedFallback()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMilliseconds(150), TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(20), () => false);
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+
+            await WaitForCall(mockActionable, nameof(MockCompositeSourceActionable.StartCurrent));
+            await Task.Delay(TimeSpan.FromMilliseconds(300));
+
+            Assert.Equal(1, mockActionable.GoToNextCallCount);
         }
 
         // Waits until the mock has recorded the given call, for an action that the applier runs on its

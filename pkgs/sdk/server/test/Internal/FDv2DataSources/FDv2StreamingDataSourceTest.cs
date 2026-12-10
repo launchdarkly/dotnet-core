@@ -417,6 +417,34 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             }
         }
 
+        // The synchronizer fallback logic watches this source's own sink, so a stream that has been
+        // Interrupted must report Valid again once it applies data, or it falls back after 2 minutes
+        // even though it recovered, and a fallback stream never recovers to the primary.
+        [Fact]
+        public async Task AppliedChangesetReportsValidAfterInterruption()
+        {
+            using (var dataSource = MakeDataSource())
+            {
+                var startTask = dataSource.Start();
+
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent", "{invalid json"));
+                Assert.Equal(DataSourceState.Interrupted, _updateSink.StatusUpdates.ExpectValue().State);
+
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent",
+                    CreateServerIntentJson("xfer-full", "p1", 1)));
+                _mockEventSource.TriggerMessage(CreateMessageEvent("payload-transferred",
+                    CreatePayloadTransferredJson("(p:p1:1)", 1)));
+
+                Assert.True(await startTask);
+                _updateSink.Applies.ExpectValue();
+                var status = _updateSink.StatusUpdates.ExpectValue();
+                Assert.Equal(DataSourceState.Valid, status.State);
+                Assert.False(status.LastError.HasValue);
+            }
+        }
+
         [Fact]
         public void HeartbeatEventIsSilentlyIgnored()
         {
@@ -806,6 +834,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 var result = await startTask;
                 Assert.True(result);
 
+                var status = _updateSink.StatusUpdates.ExpectValue();
+                Assert.Equal(DataSourceState.Valid, status.State);
+                Assert.False(status.LastError.HasValue);
                 _updateSink.StatusUpdates.ExpectNoValue(TimeSpan.FromMilliseconds(50));
                 Assert.False(_mockEventSource.IsClosed);
             }
@@ -870,6 +901,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
                 await startTask;
                 Assert.True(dataSource.Initialized);
+                Assert.Equal(DataSourceState.Valid, _updateSink.StatusUpdates.ExpectValue().State);
 
                 // Now trigger an unrecoverable error after initialization
                 var exception = new EventSourceServiceUnsuccessfulResponseException(403);

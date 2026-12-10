@@ -35,6 +35,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         bool IsAtFirst();
 
         /// <summary>
+        /// Returns whether the composite source has a source other than the current one that it can still use.
+        /// Returns false after the composite source is disposed.
+        /// </summary>
+        bool HasOtherSource();
+
+        /// <summary>
         /// Blocks the the current source's factory. This prevents the current source's factory from being used again.
         /// Note that this does not tear down the current data source, it just prevents its factory from being used again.
         /// </summary>

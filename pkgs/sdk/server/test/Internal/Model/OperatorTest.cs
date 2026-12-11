@@ -363,6 +363,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.Model
         [InlineData("semVerGreaterThan", "2.0.0-rc.1", "2.0.0-rc.0", true)]
         [InlineData("semVerLessThan", "2.0.1", "xbad%ver", false)]
         [InlineData("semVerGreaterThan", "2.0.1", "xbad%ver", false)]
+        [InlineData("semVerLessThan", "99999999999.0.0", "1.0.0", false)]
+        [InlineData("semVerEqual", "99999999999.0.0", "1.0.0", false)]
+        [InlineData("semVerGreaterThan", "1.99999999999.0", "2.0.0", false)]
+        [InlineData("semVerEqual", "1.2.3\n", "1.2.3", false)]
+        [InlineData("semVerEqual", "\u0661.\u0662.\u0663", "1.2.3", false)]
         public void Apply_Any_Operators(string opName, object userValue, object clauseValue, bool expected)
         {
             var result = ApplyOperator(opName, ArbitraryValue(userValue), ArbitraryValue(clauseValue));

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace LaunchDarkly.Sdk.Server.Internal.Model
@@ -6,8 +7,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.Model
     internal struct SemanticVersion
     {
         static readonly Regex VERSION_REGEX = new Regex(
-            @"^(?<major>0|[1-9]\d*)(\.(?<minor>0|[1-9]\d*))?(\.(?<patch>0|[1-9]\d*))?" +
-            @"(\-(?<prerel>[0-9A-Za-z\-\.]+))?(\+(?<build>[0-9A-Za-z\-\.]+))?$",
+            @"^(?<major>0|[1-9][0-9]*)(\.(?<minor>0|[1-9][0-9]*))?(\.(?<patch>0|[1-9][0-9]*))?" +
+            @"(\-(?<prerel>[0-9A-Za-z\-\.]+))?(\+(?<build>[0-9A-Za-z\-\.]+))?\z",
             RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture | RegexOptions.Compiled);
 
         public int Major { get; private set; }
@@ -40,16 +41,26 @@ namespace LaunchDarkly.Sdk.Server.Internal.Model
             {
                 throw new ArgumentException("Invalid semantic version");
             }
-            var major = int.Parse(m.Groups["major"].Value);
+            var major = ParseComponent(m.Groups["major"].Value);
             if ((!m.Groups["minor"].Success || !m.Groups["patch"].Success) && !allowMissingMinorAndPatch)
             {
                 throw new ArgumentException("Invalid semantic version");
             }
-            var minor = m.Groups["minor"].Success ? int.Parse(m.Groups["minor"].Value) : 0;
-            var patch = m.Groups["patch"].Success ? int.Parse(m.Groups["patch"].Value) : 0;
+            var minor = m.Groups["minor"].Success ? ParseComponent(m.Groups["minor"].Value) : 0;
+            var patch = m.Groups["patch"].Success ? ParseComponent(m.Groups["patch"].Value) : 0;
             var prerelease = m.Groups["prerel"].Value;
             var build = m.Groups["build"].Value;
             return new SemanticVersion(major, minor, patch, prerelease, build);
+        }
+
+        // A version component that does not fit in an int makes the version invalid.
+        private static int ParseComponent(string s)
+        {
+            if (!int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var n))
+            {
+                throw new ArgumentException("Invalid semantic version");
+            }
+            return n;
         }
 
         /// <summary>

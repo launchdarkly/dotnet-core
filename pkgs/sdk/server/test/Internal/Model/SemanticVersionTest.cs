@@ -59,6 +59,36 @@ namespace LaunchDarkly.Sdk.Server.Internal.Model
             Assert.Throws<ArgumentException>(() => SemanticVersion.Parse("2.3.04", false));
         }
 
+        [Theory]
+        [InlineData("2147483648.0.0")]
+        [InlineData("1.2147483648.0")]
+        [InlineData("1.0.2147483648")]
+        [InlineData("99999999999999999999999.0.0")]
+        public void ComponentAboveIntRangeIsNotAllowed(string s)
+        {
+            Assert.Throws<ArgumentException>(() => SemanticVersion.Parse(s, true));
+        }
+
+        [Fact]
+        public void ComponentAtIntMaxIsAllowed()
+        {
+            Assert.Equal(int.MaxValue, SemanticVersion.Parse("2147483647.0.0").Major);
+        }
+
+        [Theory]
+        [InlineData("1.2.3\n")]
+        [InlineData("1.2.3-beta\n")]
+        [InlineData("1.2.3+build\n")]
+        [InlineData("1.2\n")]
+        [InlineData("١.٢.٣")]
+        [InlineData("1.٢.3")]
+        [InlineData("1٢.0.0")]
+        [InlineData("1.2.3٣")]
+        public void TrailingNewlineAndNonAsciiDigitsAreNotAllowed(string s)
+        {
+            Assert.Throws<ArgumentException>(() => SemanticVersion.Parse(s, true));
+        }
+
         [Fact]
         public void ZeroByItselfIsAllowed()
         {

@@ -1492,6 +1492,188 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Assert.Equal(1, mockActionable.GoToNextCallCount);
         }
 
+        // The synchronizer list is circular, so falling back from the only eligible synchronizer
+        // would rebuild that same synchronizer. It keeps running instead (DATASYSTEM 1.2.20.1).
+        [Fact]
+        public async Task NoStartupFallbackWhenOnlyOneSourceRemains()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetEligibleSourceCount(1);
+
+            new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5),
+                TimeSpan.FromMilliseconds(20), () => false);
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150));
+
+            Assert.Empty(mockActionable.CallSequence);
+            AssertLogMessageRegex(false, LogLevel.Warn, ".*did not initialize within.*");
+        }
+
+        [Fact]
+        public async Task NoInterruptedFallbackWhenOnlyOneSourceRemains()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetEligibleSourceCount(1);
+
+            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+                mockActionable, TestLogger, TimeSpan.FromMilliseconds(20), TimeSpan.FromMinutes(5));
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150));
+
+            Assert.Empty(mockActionable.CallSequence);
+            AssertLogMessageRegex(false, LogLevel.Warn, ".*has been interrupted for more than.*");
+        }
+
+        // The tests below run the whole data source with a short startup timeout, so the
+        // timeout fires several times during each test.
+        private static readonly TimeSpan ShortStartupTimeout = TimeSpan.FromMilliseconds(50);
+        private static readonly TimeSpan SeveralStartupTimeouts = TimeSpan.FromMilliseconds(500);
+
+        // A synchronizer that reports Initializing and then never delivers data, like a stream
+        // whose connection keeps failing. It counts how many instances were created.
+        private static SourceFactory SilentSynchronizer(Func<int> onCreate)
+        {
+            return (updatesSink) =>
+            {
+                onCreate();
+                return new MockDataSourceWithInit(() =>
+                {
+                    updatesSink.UpdateStatus(DataSourceState.Initializing, null);
+                    return Task.CompletedTask;
+                });
+            };
+        }
+
+        private static SourceFactory DataDeliveringSource(Func<int> onCreate, int selectorVersion)
+        {
+            return (updatesSink) =>
+            {
+                onCreate();
+                return new MockDataSourceWithInit(() =>
+                {
+                    updatesSink.Apply(new ChangeSet<ItemDescriptor>(ChangeSetType.Full,
+                        Selector.Make(selectorVersion, "state"),
+                        new List<KeyValuePair<DataKind, KeyedItems<ItemDescriptor>>>(), null));
+                    updatesSink.UpdateStatus(DataSourceState.Valid, null);
+                    return Task.CompletedTask;
+                });
+            };
+        }
+
+        // Streaming() and Polling() configure one synchronizer and no initializers.
+        [Fact]
+        public async Task OnlySynchronizerIsNotRestartedWhileDataSystemHasNoData()
+        {
+            var created = 0;
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(
+                new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory>(),
+                new List<SourceFactory> { SilentSynchronizer(() => Interlocked.Increment(ref created)) },
+                new List<SourceFactory>(),
+                TestLogger, ShortStartupTimeout);
+            _ = dataSource.Start();
+
+            await Task.Delay(SeveralStartupTimeouts);
+
+            Assert.Equal(1, Volatile.Read(ref created));
+            dataSource.Dispose();
+        }
+
+        // Default() has two synchronizers. Once an unrecoverable error blocks the first, the
+        // second is the only one left and keeps running.
+        [Fact]
+        public async Task SynchronizerLeftAfterBlockIsNotRestartedWhileDataSystemHasNoData()
+        {
+            var firstCreated = 0;
+            var secondCreated = 0;
+            SourceFactory failingSynchronizer = (updatesSink) =>
+            {
+                Interlocked.Increment(ref firstCreated);
+                return new MockDataSourceWithInit(() =>
+                {
+                    updatesSink.UpdateStatus(DataSourceState.Off, new DataSourceStatus.ErrorInfo
+                    {
+                        Kind = DataSourceStatus.ErrorKind.ErrorResponse,
+                        StatusCode = 401,
+                        Recoverable = false,
+                        Time = DateTime.Now
+                    });
+                    return Task.CompletedTask;
+                });
+            };
+
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(
+                new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory>(),
+                new List<SourceFactory>
+                {
+                    failingSynchronizer,
+                    SilentSynchronizer(() => Interlocked.Increment(ref secondCreated))
+                },
+                new List<SourceFactory>(),
+                TestLogger, ShortStartupTimeout);
+            _ = dataSource.Start();
+
+            await Task.Delay(SeveralStartupTimeouts);
+
+            Assert.Equal(1, Volatile.Read(ref firstCreated));
+            Assert.Equal(1, Volatile.Read(ref secondCreated));
+            dataSource.Dispose();
+        }
+
+        [Fact]
+        public async Task SilentSynchronizerFallsBackToNextSynchronizer()
+        {
+            var firstCreated = 0;
+            var secondCreated = 0;
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(
+                new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory>(),
+                new List<SourceFactory>
+                {
+                    SilentSynchronizer(() => Interlocked.Increment(ref firstCreated)),
+                    DataDeliveringSource(() => Interlocked.Increment(ref secondCreated), 1)
+                },
+                new List<SourceFactory>(),
+                TestLogger, ShortStartupTimeout);
+            _ = dataSource.Start();
+
+            await Task.Delay(SeveralStartupTimeouts);
+
+            // The second synchronizer delivered data, so nothing replaced it.
+            Assert.Equal(1, Volatile.Read(ref firstCreated));
+            Assert.Equal(1, Volatile.Read(ref secondCreated));
+            dataSource.Dispose();
+        }
+
+        // Data from an initializer counts: a synchronizer that starts after it has no startup
+        // deadline, even if it never delivers data itself.
+        [Fact]
+        public async Task NoStartupFallbackWhenInitializerDeliveredData()
+        {
+            var firstCreated = 0;
+            var secondCreated = 0;
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(
+                new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory> { DataDeliveringSource(() => 0, 1) },
+                new List<SourceFactory>
+                {
+                    SilentSynchronizer(() => Interlocked.Increment(ref firstCreated)),
+                    SilentSynchronizer(() => Interlocked.Increment(ref secondCreated))
+                },
+                new List<SourceFactory>(),
+                TestLogger, ShortStartupTimeout);
+            _ = dataSource.Start();
+
+            await Task.Delay(SeveralStartupTimeouts);
+
+            Assert.Equal(1, Volatile.Read(ref firstCreated));
+            Assert.Equal(0, Volatile.Read(ref secondCreated));
+            dataSource.Dispose();
+        }
+
         // Waits until the mock has recorded the given call, for an action that the applier runs on its
         // own task. The deadline is far longer than the applier's timeouts, so that only an action that
         // never happens fails the wait.
@@ -1513,6 +1695,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             private readonly List<string> _calls = new List<string>();
             private Predicate<CompositeEntryKind> _lastBlockAllPredicate;
             private bool _isAtFirst = false;
+            private int _eligibleSourceCount = 2;
 
             public bool DisposeCurrentCalled => CallCount(nameof(DisposeCurrent)) > 0;
             public bool GoToNextCalled => CallCount(nameof(GoToNext)) > 0;
@@ -1578,6 +1761,22 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 lock (_lock)
                 {
                     _isAtFirst = value;
+                }
+            }
+
+            public int EligibleSourceCount()
+            {
+                lock (_lock)
+                {
+                    return _eligibleSourceCount;
+                }
+            }
+
+            public void SetEligibleSourceCount(int value)
+            {
+                lock (_lock)
+                {
+                    _eligibleSourceCount = value;
                 }
             }
 

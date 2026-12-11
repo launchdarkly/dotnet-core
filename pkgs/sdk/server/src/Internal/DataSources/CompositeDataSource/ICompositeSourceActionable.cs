@@ -35,6 +35,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         bool IsAtFirst();
 
         /// <summary>
+        /// Returns how many sources the composite can still use: its list, minus any source that
+        /// has been blocked. A block that is still queued is not counted until it has run.
+        /// </summary>
+        int EligibleSourceCount();
+
+        /// <summary>
         /// Blocks the the current source's factory. This prevents the current source's factory from being used again.
         /// Note that this does not tear down the current data source, it just prevents its factory from being used again.
         /// </summary>

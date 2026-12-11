@@ -426,6 +426,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
         }
 
+        public int EligibleSourceCount()
+        {
+            lock (_lock)
+            {
+                return _sourcesList.Length;
+            }
+        }
+
         public void BlockCurrent()
         {
             if (_disposed)

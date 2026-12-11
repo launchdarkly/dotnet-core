@@ -31,6 +31,20 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             IList<SourceFactory> fdv1Synchronizers,
             Logger logger)
         {
+            return CreateFDv2DataSource(updatesSink, initializers, synchronizers, fdv1Synchronizers, logger,
+                ActionApplierTimedFallbackAndRecovery.DefaultStartupFallbackTimeout);
+        }
+
+        // startupFallbackTimeout is how long a synchronizer may run without the data system
+        // having data before it falls back. Tests shorten it.
+        internal static IDataSource CreateFDv2DataSource(
+            IDataSourceUpdatesV2 updatesSink,
+            IList<SourceFactory> initializers,
+            IList<SourceFactory> synchronizers,
+            IList<SourceFactory> fdv1Synchronizers,
+            Logger logger,
+            TimeSpan startupFallbackTimeout)
+        {
             var sublogger = logger.SubLogger(LogNames.FDv2DataSourceSubLog);
 
             // The flow-control appliers (fast-fallback, blacklist, timed-fallback-and-recovery)
@@ -58,7 +72,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // hangs during startup is retried forever and never yields to the next one.
             ActionApplierFactory synchronizerApplierFactory =
                 (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger,
-                    () => initializationTracker.HasData);
+                    ActionApplierTimedFallbackAndRecovery.DefaultInterruptedFallbackTimeout,
+                    ActionApplierTimedFallbackAndRecovery.DefaultValidRecoveryTimeout,
+                    startupFallbackTimeout, () => initializationTracker.HasData);
 
             var initializationObserver =
                 new InitializationObserver(initializationTracker, DataSourceCategory.Initializers);
@@ -210,26 +226,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             private readonly TimeSpan _validRecoveryTimeout;
             private readonly TimeSpan _startupFallbackTimeout;
             private readonly Func<bool> _dataSystemHasData;
-            private static readonly TimeSpan DefaultInterruptedFallbackTimeout = TimeSpan.FromMinutes(2);
-            private static readonly TimeSpan DefaultValidRecoveryTimeout = TimeSpan.FromMinutes(5);
-            private static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
+            internal static readonly TimeSpan DefaultInterruptedFallbackTimeout = TimeSpan.FromMinutes(2);
+            internal static readonly TimeSpan DefaultValidRecoveryTimeout = TimeSpan.FromMinutes(5);
+            internal static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
 
             public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger)
                 : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout)
-            {
-            }
-
-            /// <summary>
-            /// Creates an applier that also falls back when the data system still has no data
-            /// 10 seconds after this applier's source was created.
-            /// </summary>
-            /// <param name="actionable">the composite to act on</param>
-            /// <param name="logger">the logger</param>
-            /// <param name="dataSystemHasData">reports whether the data system has received any data</param>
-            public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
-                Func<bool> dataSystemHasData)
-                : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout,
-                    DefaultStartupFallbackTimeout, dataSystemHasData)
             {
             }
 
@@ -285,6 +287,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         }
 
                         CancelPendingStartupFallback();
+
+                        // The synchronizer list is circular, so with one source left GoToNext
+                        // would rebuild this same source, every timeout, until data arrives.
+                        // The only eligible source keeps running (DATASYSTEM 1.2.20.1).
+                        if (_actionable.EligibleSourceCount() <= 1)
+                        {
+                            return;
+                        }
 
                         // This source is being replaced, so its other timers must not act on
                         // whichever source replaces it.
@@ -378,6 +388,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                                     _fallbackCanceller?.Dispose();
                                     _fallbackCanceller = null;
                                     _fallbackTask = null;
+
+                                    // As for the startup fallback: a lone source keeps running.
+                                    if (_actionable.EligibleSourceCount() <= 1)
+                                    {
+                                        return;
+                                    }
 
                                     _log.Warn("Current data source has been interrupted for more than {0} minutes, falling back to next source.", _interruptedFallbackTimeout.TotalMinutes);
 

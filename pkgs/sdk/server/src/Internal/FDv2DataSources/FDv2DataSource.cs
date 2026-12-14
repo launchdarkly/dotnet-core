@@ -23,13 +23,17 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// <param name="synchronizers">List of data source factories used for synchronization</param>
         /// <param name="fdv1Synchronizers">List of data source factories used for FDv1 synchronization if fallback to FDv1 occurs</param>
         /// <param name="logger">the logger instance to use</param>
+        /// <param name="startupFallbackTimeout">how long a synchronizer may go without providing data, before any
+        /// data has been applied, before the data source falls back to the next synchronizer; null for the
+        /// default of 10 seconds</param>
         /// <returns>a new data source instance</returns>
         public static IDataSource CreateFDv2DataSource(
             IDataSourceUpdatesV2 updatesSink,
             IList<SourceFactory> initializers,
             IList<SourceFactory> synchronizers,
             IList<SourceFactory> fdv1Synchronizers,
-            Logger logger)
+            Logger logger,
+            TimeSpan? startupFallbackTimeout = null)
         {
             var sublogger = logger.SubLogger(LogNames.FDv2DataSourceSubLog);
 
@@ -43,6 +47,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             ActionApplierFactory fastFallbackApplierFactory = (actionable) => new ActionApplierFastFallback(actionable);
             ActionApplierFactory timedFallbackAndRecoveryApplierFactory =
                 (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger);
+
+            // Before any data has been applied, a synchronizer that stays silent is abandoned after a short
+            // startup timeout, if another synchronizer can take over.
+            var dataAppliedObserver = new DataAppliedObserver();
+            ActionApplierFactory synchronizerApplierFactory =
+                (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger,
+                    () => dataAppliedObserver.DataApplied,
+                    startupFallbackTimeout ?? ActionApplierTimedFallbackAndRecovery.DefaultStartupFallbackTimeout);
 
             // The FDv1 fallback applier is phase-agnostic: when the directive is observed it
             // calls BlockAll(FDv2) to remove every FDv2 entry from the outer list, then GoToNext
@@ -80,6 +92,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         return new CompositeSource("Initializers", sink, initializerFactory, sublogger, circular: false);
                     },
                     (actionable) => new CompositeObserver(
+                        dataAppliedObserver,
                         initializationObserver,
                         fdv1FallbackApplierFactory(actionable),
                         blacklistWhenSuccessOrOff(actionable)),
@@ -99,13 +112,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         for (int i = 0; i < synchronizers.Count; i++)
                         {
                             synchronizersFactoryTuples.Add((synchronizers[i],
-                                timedFallbackAndRecoveryApplierFactory,
+                                synchronizerApplierFactory,
                                 CompositeEntryKind.FDv2));
                         }
 
                         return new CompositeSource("Synchronizers", sink, synchronizersFactoryTuples, sublogger);
                     },
-                    (actionable) => new CompositeObserver(synchronizationObserver, fdv1FallbackApplierFactory(actionable)),
+                    (actionable) => new CompositeObserver(dataAppliedObserver, synchronizationObserver,
+                        fdv1FallbackApplierFactory(actionable)),
                     CompositeEntryKind.FDv2
                 ));
             }
@@ -186,202 +200,185 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         /// <summary>
-        /// Action applier for synchronizers that handles falling back to the next synchronizer when Interrupted and Off states is seen.
+        /// Action applier for synchronizers. It falls back to the next synchronizer when the current one is off,
+        /// stays interrupted for too long, or provides no data in time during startup. It recovers to the first
+        /// synchronizer when a later one stays valid for long enough.
         /// </summary>
+        /// <remarks>
+        /// Each condition only tells this applier that it is met. This applier is the only one that moves the
+        /// composite, and it moves it at most once.
+        /// </remarks>
         internal class ActionApplierTimedFallbackAndRecovery : IDataSourceObserver
         {
             private readonly ICompositeSourceActionable _actionable;
             private readonly Logger _log;
             private readonly object _lock = new object();
-            private Task _fallbackTask;
-            private CancellationTokenSource _fallbackCanceller;
-            private Task _recoveryTask;
-            private CancellationTokenSource _recoveryCanceller;
             private readonly TimeSpan _interruptedFallbackTimeout;
             private readonly TimeSpan _validRecoveryTimeout;
+            private readonly TimeSpan _startupFallbackTimeout;
+            private readonly Func<bool> _hasDataBeenApplied;
+            // Met when the source provides no data within the startup timeout. It is armed only while the data
+            // system has no data.
+            private readonly TimedCondition _startupFallback;
+            // Met when the source stays interrupted for the interrupted fallback timeout.
+            private readonly TimedCondition _interruptedFallback;
+            // Met when a source that is not the first stays valid for the valid recovery timeout.
+            private readonly TimedCondition _validRecovery;
+            // True after this applier moves the composite to another source, or after the FDv1 fallback takes
+            // over. Statuses that its source reports after that are ignored.
+            private bool _retired;
             private static readonly TimeSpan DefaultInterruptedFallbackTimeout = TimeSpan.FromMinutes(2);
             private static readonly TimeSpan DefaultValidRecoveryTimeout = TimeSpan.FromMinutes(5);
+            internal static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
 
             public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger)
                 : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout)
             {
             }
 
+            // hasDataBeenApplied reports whether the data system has applied any data. While it has not, the
+            // current source is abandoned if it provides no data within the startup timeout.
+            public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
+                Func<bool> hasDataBeenApplied, TimeSpan startupFallbackTimeout)
+                : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout,
+                    hasDataBeenApplied, startupFallbackTimeout)
+            {
+            }
+
             internal ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger, TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout)
+                : this(actionable, logger, interruptedFallbackTimeout, validRecoveryTimeout, null, TimeSpan.Zero)
+            {
+            }
+
+            internal ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
+                TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout,
+                Func<bool> hasDataBeenApplied, TimeSpan startupFallbackTimeout)
             {
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
                 _log = logger ?? throw new ArgumentNullException(nameof(logger));
                 _interruptedFallbackTimeout = interruptedFallbackTimeout;
                 _validRecoveryTimeout = validRecoveryTimeout;
+                _hasDataBeenApplied = hasDataBeenApplied;
+                _startupFallbackTimeout = startupFallbackTimeout;
+                _startupFallback = new TimedCondition(startupFallbackTimeout, _lock, OnStartupFallbackMet);
+                _interruptedFallback = new TimedCondition(interruptedFallbackTimeout, _lock, OnInterruptedFallbackMet);
+                _validRecovery = new TimedCondition(validRecoveryTimeout, _lock, OnValidRecoveryMet);
+
+                // An applier is created each time its source becomes the current source, so this times
+                // the source from when it is started.
+                if (_hasDataBeenApplied != null && !_hasDataBeenApplied())
+                {
+                    lock (_lock)
+                    {
+                        _startupFallback.Arm();
+                    }
+                }
             }
 
             public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
             {
-                // When the FDv1 directive rides on the status, the FDv1 fallback applier owns the
-                // transition. Bail before scheduling timers or advancing within the inner sync
-                // list -- otherwise we'd briefly start the next sync before the outer composite
-                // disposes us.
-                if (newError?.FDv1Fallback == true)
-                {
-                    return;
-                }
-
                 lock (_lock)
                 {
-                    // If there's a pending fallback task and status is not Interrupted, cancel it
-                    if (_fallbackTask != null && newState != DataSourceState.Interrupted)
+                    if (_retired)
                     {
-                        CancelPendingFallbackTask();
-                    }
-
-                    // If there's a pending recovery task and status is not Valid, cancel it
-                    if (_recoveryTask != null && newState != DataSourceState.Valid)
-                    {
-                        CancelPendingRecoveryTask();
-                    }
-
-                    // When a synchronizer reports it is off, fall back immediately
-                    if (newState == DataSourceState.Off)
-                    {
-                        if (newError != null && !newError.Value.Recoverable)
-                        {
-                            _actionable.BlockCurrent();
-                        }
-                        _actionable.DisposeCurrent();
-                        _actionable.GoToNext();
-                        _actionable.StartCurrent();
                         return;
                     }
 
-                    // If status is Interrupted, schedule a fallback task if not already scheduled
-                    if (_fallbackTask == null && newState == DataSourceState.Interrupted)
+                    // When the FDv1 directive rides on the status, the FDv1 fallback applier owns the
+                    // transition. Stop here, so that this applier does not start the next synchronizer
+                    // before the outer composite disposes this one.
+                    if (newError?.FDv1Fallback == true)
                     {
-                        _fallbackCanceller = new CancellationTokenSource();
-                        var cancellationToken = _fallbackCanceller.Token;
-
-                        // Schedule a task to check after 2 minutes if status is still Interrupted
-                        _fallbackTask = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await Task.Delay(_interruptedFallbackTimeout, cancellationToken);
-
-                                // If we reach here, the task wasn't cancelled during the delay
-                                // But we need to check again inside the lock to handle race conditions
-                                lock (_lock)
-                                {
-                                    // If _interruptedFallbackTask is null, the task was cancelled after the delay completed
-                                    // Also check if the token was cancelled as an additional safety check
-                                    if (_fallbackTask == null || cancellationToken.IsCancellationRequested)
-                                    {
-                                        return;
-                                    }
-
-                                    // Clean up
-                                    _fallbackCanceller?.Dispose();
-                                    _fallbackCanceller = null;
-                                    _fallbackTask = null;
-
-                                    _log.Warn("Current data source has been interrupted for more than {0} minutes, falling back to next source.", _interruptedFallbackTimeout.TotalMinutes);
-
-                                    // Do the fallback: dispose current, go to next, start current
-                                    _actionable.DisposeCurrent();
-                                    _actionable.GoToNext();
-                                    _actionable.StartCurrent();
-                                }
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                // Task was cancelled, which is expected if status changed
-                                // Clean up the task reference
-                                lock (_lock)
-                                {
-                                    _fallbackTask = null;
-                                }
-                                // The CancellationTokenSource will be disposed by CancelPendingFallbackTask
-                            }
-                        }, cancellationToken);
+                        Retire();
+                        return;
                     }
 
-                    // If we are not at the first of the underlying sources and status is Valid, schedule a recovery task if not already scheduled
-                    if (_recoveryTask == null && !_actionable.IsAtFirst() && newState == DataSourceState.Valid)
+                    switch (newState)
                     {
-                        _recoveryCanceller = new CancellationTokenSource();
-                        var cancellationToken = _recoveryCanceller.Token;
-
-                        // Schedule a task to check after 5 minutes if status is still Valid
-                        _recoveryTask = Task.Run(async () =>
-                        {
-                            try
+                        case DataSourceState.Off:
+                            // An off source falls back at once. A source with a non-recoverable error is
+                            // not used again.
+                            FallBack(newError != null && !newError.Value.Recoverable);
+                            break;
+                        case DataSourceState.Valid:
+                            _startupFallback.Disarm();
+                            _interruptedFallback.Disarm();
+                            if (!_actionable.IsAtFirst())
                             {
-                                await Task.Delay(_validRecoveryTimeout, cancellationToken);
-
-                                // If we reach here, the task wasn't cancelled during the delay
-                                // But we need to check again inside the lock to handle race conditions
-                                lock (_lock)
-                                {
-                                    // If _validRecoveryTask is null, the task was cancelled after the delay completed
-                                    // Also check if the token was cancelled as an additional safety check
-                                    if (_recoveryTask == null || cancellationToken.IsCancellationRequested)
-                                    {
-                                        return;
-                                    }
-
-                                    // Clean up
-                                    _recoveryCanceller?.Dispose();
-                                    _recoveryCanceller = null;
-                                    _recoveryTask = null;
-
-                                    _log.Info("Current data source has been valid for more than {0} minutes, recovering to primary source.", _validRecoveryTimeout.TotalMinutes);
-
-                                    // Do the recovery: dispose current, go to first, start current
-                                    _actionable.DisposeCurrent();
-                                    _actionable.GoToFirst();
-                                    _actionable.StartCurrent();
-                                }
+                                _validRecovery.Arm();
                             }
-                            catch (OperationCanceledException)
-                            {
-                                // Task was cancelled, which is expected if status changed
-                                // Clean up the task reference
-                                lock (_lock)
-                                {
-                                    _recoveryTask = null;
-                                }
-                                // The CancellationTokenSource will be disposed by CancelPendingRecoveryTask
-                            }
-                        }, cancellationToken);
+                            break;
+                        case DataSourceState.Interrupted:
+                            _validRecovery.Disarm();
+                            _interruptedFallback.Arm();
+                            break;
+                        default:
+                            _interruptedFallback.Disarm();
+                            _validRecovery.Disarm();
+                            break;
                     }
                 }
-            }
-
-            private void CancelPendingFallbackTask()
-            {
-                if (_fallbackCanceller != null)
-                {
-                    _fallbackCanceller.Cancel();
-                    _fallbackCanceller.Dispose();
-                    _fallbackCanceller = null;
-                }
-
-                _fallbackTask = null;
-            }
-
-            private void CancelPendingRecoveryTask()
-            {
-                if (_recoveryCanceller != null)
-                {
-                    _recoveryCanceller.Cancel();
-                    _recoveryCanceller.Dispose();
-                    _recoveryCanceller = null;
-                }
-
-                _recoveryTask = null;
             }
 
             public void Apply(ChangeSet<ItemDescriptor> changeSet)
             {
-                // apply does nothing wrt fallback and recovery, only status matters
+                // Data from the source ends its startup timeout; otherwise only status matters
+                lock (_lock)
+                {
+                    _startupFallback.Disarm();
+                }
+            }
+
+            // The condition callbacks below run while the lock is held.
+
+            private void OnStartupFallbackMet()
+            {
+                // With no other source, the current source keeps running.
+                if (_hasDataBeenApplied() || !_actionable.HasOtherSource())
+                {
+                    return;
+                }
+
+                _log.Info("Current data source has not provided data within {0} seconds of starting, falling back to next source.", _startupFallbackTimeout.TotalSeconds);
+                FallBack(false);
+            }
+
+            private void OnInterruptedFallbackMet()
+            {
+                _log.Warn("Current data source has been interrupted for more than {0} minutes, falling back to next source.", _interruptedFallbackTimeout.TotalMinutes);
+                FallBack(false);
+            }
+
+            private void OnValidRecoveryMet()
+            {
+                _log.Info("Current data source has been valid for more than {0} minutes, recovering to primary source.", _validRecoveryTimeout.TotalMinutes);
+                Retire();
+                _actionable.DisposeCurrent();
+                _actionable.GoToFirst();
+                _actionable.StartCurrent();
+            }
+
+            // Disposes the current source and starts the next one. The caller holds the lock.
+            private void FallBack(bool blockCurrent)
+            {
+                Retire();
+                if (blockCurrent)
+                {
+                    _actionable.BlockCurrent();
+                }
+                _actionable.DisposeCurrent();
+                _actionable.GoToNext();
+                _actionable.StartCurrent();
+            }
+
+            // Stops every condition and makes this applier ignore its source from now on. The caller holds
+            // the lock.
+            private void Retire()
+            {
+                _retired = true;
+                _startupFallback.Disarm();
+                _interruptedFallback.Disarm();
+                _validRecovery.Disarm();
             }
         }
 
@@ -485,6 +482,25 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             }
         }
 
+
+        /// <summary>
+        /// Records whether any data has been applied, from any source.
+        /// </summary>
+        private class DataAppliedObserver : IDataSourceObserver
+        {
+            private volatile bool _dataApplied;
+
+            public bool DataApplied => _dataApplied;
+
+            public void Apply(ChangeSet<ItemDescriptor> changeSet)
+            {
+                _dataApplied = true;
+            }
+
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            {
+            }
+        }
 
         public enum DataSourceCategory
         {

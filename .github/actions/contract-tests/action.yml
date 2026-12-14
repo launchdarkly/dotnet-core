@@ -83,6 +83,7 @@ runs:
     - name: Run Contract Tests
       uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests/v1
       with:
+        branch: mk/SDK-3895/windows-unzip
         test_service_port: ${{ inputs.test_service_port }}
         enable_persistence_tests: ${{ inputs.enable_persistence_tests }}
         # Leave the service up for the FDv2 run that follows.
@@ -94,6 +95,7 @@ runs:
       if: inputs.run_fdv2_tests == 'true'
       uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests/v1
       with:
+        branch: mk/SDK-3895/windows-unzip
         test_service_port: ${{ inputs.test_service_port }}
         version: 'v3'
         debug_logging: 'true'

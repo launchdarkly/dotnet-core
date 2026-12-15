@@ -1,6 +1,6 @@
 # Contributing to the LaunchDarkly SDK Redis Integration
 
-The source code for this library is [here](https://github.com/launchdarkly/dotnet-core/tree/main/pkgs/dotnet-server-sdk-redis). We encourage pull-requests and other contributions from the community. Since this library is meant to be used in conjunction with the LaunchDarkly .NET Server SDK, you may want to look at the [.NET Server SDK source code](https://github.com/launchdarkly/dotnet-core/tree/main/pkgs/sdk/server) and our [SDK contributor's guide](https://docs.launchdarkly.com/sdk/concepts/contributors-guide).
+The source code for this library is [here](https://github.com/launchdarkly/dotnet-core/tree/main/pkgs/dotnet-server-sdk-redis). We encourage pull-requests and other contributions from the community. Since this library is meant to be used in conjunction with the LaunchDarkly .NET Server SDK, you may want to look at the [.NET Server SDK source code](https://github.com/launchdarkly/dotnet-core/tree/main/pkgs/sdk/server) and our [SDK contributor's guide](https://launchdarkly.com/docs/sdk/concepts/contributors-guide?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_docs).
 
 ## Submitting bug reports and feature requests
  

@@ -4,7 +4,7 @@ _layout: landing
 
 # LaunchDarkly Server-Side SDK for .NET
 
-For first time users, visit our [LaunchDarkly Docs](https://docs.launchdarkly.com/sdk/server-side/dotnet) page.  
+For first time users, visit our [LaunchDarkly Docs](https://launchdarkly.com/docs/sdk/server-side/dotnet?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_docs) page.  
 Within these docs, the <xref:LaunchDarkly.Sdk.Server.LdClient> and the <xref:LaunchDarkly.Sdk.ContextBuilder> are good 
 starting points to explore from.
 

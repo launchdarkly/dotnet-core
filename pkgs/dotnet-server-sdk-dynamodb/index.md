@@ -1,6 +1,6 @@
 The [`LaunchDarkly.ServerSdk.DynamoDb`](https://nuget.org/packages/LaunchDarkly.ServerSdk.DynamoDB) package provides a Consul-backed persistence mechanism (data store) for the [LaunchDarkly .NET SDK](https://github.com/launchdarkly/dotnet-server-sdk), replacing the default in-memory data store. It uses the [AWS SDK for .NET](https://aws.amazon.com/sdk-for-net/).
 
-For more information, see also: [Using DynamoDB as a persistent feature store](https://docs.launchdarkly.com/sdk/features/storing-data/dynamodb#net).
+For more information, see also: [Using DynamoDB as a persistent feature store](https://launchdarkly.com/docs/sdk/features/storing-data/dynamodb?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_docs#net).
 
 Version 2.0.0 and above of this library works with version 6.0.0 and above of the LaunchDarkly .NET SDK. For earlier versions of the SDK, use the latest 1.x release of this library.
 

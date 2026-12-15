@@ -242,7 +242,7 @@ This project adheres to [Semantic Versioning](http://semver.org).
 
 ## [4.0.0] - 2023-10-18
 ### Added:
-- Added Automatic Mobile Environment Attributes functionality which makes it simpler to target your mobile customers based on application name or version, or on device characteristics including manufacturer, model, operating system, locale, and so on. To learn more, read [Automatic environment attributes](https://docs.launchdarkly.com/sdk/features/environment-attributes).
+- Added Automatic Mobile Environment Attributes functionality which makes it simpler to target your mobile customers based on application name or version, or on device characteristics including manufacturer, model, operating system, locale, and so on. To learn more, read [Automatic environment attributes](https://launchdarkly.com/docs/sdk/features/environment-attributes?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog).
 
 ## [3.1.0] - 2023-10-11
 ### Added:
@@ -264,7 +264,7 @@ When using multi-contexts, then this update can change the `FullyQualifiedKey` f
 ## [3.0.0] - 2022-12-21
 The latest version of this SDK supports LaunchDarkly's new custom contexts feature. Contexts are an evolution of a previously-existing concept, "users." Contexts let you create targeting rules for feature flags based on a variety of different information, including attributes pertaining to users, organizations, devices, and more. You can even combine contexts to create "multi-contexts." 
 
-For detailed information about this version, please refer to the list below. For information on how to upgrade from the previous version, please read the [migration guide](https://docs.launchdarkly.com/sdk/client-side/dotnet/migration-2-to-3).
+For detailed information about this version, please refer to the list below. For information on how to upgrade from the previous version, please read the [migration guide](https://launchdarkly.com/docs/sdk/client-side/dotnet/migration-2-to-3?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog).
 
 ### Added:
 - In `LaunchDarkly.Sdk`, the types `Context` and `ContextKind` define the new context model.
@@ -304,9 +304,9 @@ For detailed information about this version, please refer to the list below. For
 - The type `LaunchDarkly.Sdk.UnixMillisecondTime` now serializes and deserializes correctly with `System.Text.Json`.
 
 ## [2.0.0] - 2022-01-07
-This is a major rewrite that introduces a cleaner API design, adds new features, and makes the SDK code easier to maintain and extend. See the [Xamarin 1.x to client-side .NET 2.0 migration guide](https://docs.launchdarkly.com/sdk/client-side/dotnet/migration-1-to-2) for an in-depth look at the changes in 2.0; the following is a summary.
+This is a major rewrite that introduces a cleaner API design, adds new features, and makes the SDK code easier to maintain and extend. See the [Xamarin 1.x to client-side .NET 2.0 migration guide](https://launchdarkly.com/docs/sdk/client-side/dotnet/migration-1-to-2?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog) for an in-depth look at the changes in 2.0; the following is a summary.
 
-The LaunchDarkly client-side .NET SDK was formerly known as the LaunchDarkly Xamarin SDK. Xamarin for Android and iOS are _among_ its supported platforms, but it can also be used on any platform that supports .NET Core 2+, .NET Standard 2, or .NET 5+. On those platforms, it does not use any Xamarin-specific runtime libraries. To learn more about the distinction between the client-side .NET SDK and the server-side .NET SDK, read: [Client-side and server-side SDKs](https://docs.launchdarkly.com/sdk/concepts/client-side-server-side)
+The LaunchDarkly client-side .NET SDK was formerly known as the LaunchDarkly Xamarin SDK. Xamarin for Android and iOS are _among_ its supported platforms, but it can also be used on any platform that supports .NET Core 2+, .NET Standard 2, or .NET 5+. On those platforms, it does not use any Xamarin-specific runtime libraries. To learn more about the distinction between the client-side .NET SDK and the server-side .NET SDK, read: [Client-side and server-side SDKs](https://launchdarkly.com/docs/sdk/concepts/client-side-server-side?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog)
 
 ### Added:
 - `LdClient.FlagTracker` provides the ability to get notifications when flag values have changed.
@@ -343,9 +343,9 @@ The LaunchDarkly client-side .NET SDK was formerly known as the LaunchDarkly Xam
 - All types and methods that were deprecated as of the last 1.x release have been removed.
 
 ## [2.0.0-rc.1] - 2021-11-19
-This is the first release candidate version of the LaunchDarkly client-side .NET SDK 2.0-- a major rewrite that introduces a cleaner API design, adds new features, and makes the SDK code easier to maintain and extend. See the [Xamarin 1.x to client-side .NET 2.0 migration guide](https://docs.launchdarkly.com/sdk/client-side/dotnet/migration-1-to-2) for an in-depth look at the changes in 2.0; the following is a summary.
+This is the first release candidate version of the LaunchDarkly client-side .NET SDK 2.0-- a major rewrite that introduces a cleaner API design, adds new features, and makes the SDK code easier to maintain and extend. See the [Xamarin 1.x to client-side .NET 2.0 migration guide](https://launchdarkly.com/docs/sdk/client-side/dotnet/migration-1-to-2?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog) for an in-depth look at the changes in 2.0; the following is a summary.
 
-The LaunchDarkly client-side .NET SDK was formerly known as the LaunchDarkly Xamarin SDK. Xamarin for Android and iOS are _among_ its supported platforms, but it can also be used on any platform that supports .NET Core 2+, .NET Standard 2, or .NET 5+. On those platforms, it does not use any Xamarin-specific runtime libraries. To learn more about the distinction between the client-side .NET SDK and the server-side .NET SDK, read: [Client-side and server-side SDKs](https://docs.launchdarkly.com/sdk/concepts/client-side-server-side)
+The LaunchDarkly client-side .NET SDK was formerly known as the LaunchDarkly Xamarin SDK. Xamarin for Android and iOS are _among_ its supported platforms, but it can also be used on any platform that supports .NET Core 2+, .NET Standard 2, or .NET 5+. On those platforms, it does not use any Xamarin-specific runtime libraries. To learn more about the distinction between the client-side .NET SDK and the server-side .NET SDK, read: [Client-side and server-side SDKs](https://launchdarkly.com/docs/sdk/concepts/client-side-server-side?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog)
 
 ### Added:
 - `LdClient.FlagTracker` provides the ability to get notifications when flag values have changed.

@@ -294,7 +294,7 @@
 ## [8.0.0] - 2023-10-16
 The latest version of this SDK supports the ability to manage migrations or modernizations, using migration flags. You might use this functionality if you are optimizing queries, upgrading to new tech stacks, migrating from one database to another, or other similar technology changes. Migration flags are part of LaunchDarkly's Early Access Program. This feature is available to all LaunchDarkly customers but may undergo additional changes before it is finalized.
 
-For detailed information about this version, refer to the list below. For information on how to upgrade from the previous version, read the [migration guide](https://docs.launchdarkly.com/sdk/server-side/dotnet/migration-7-to-8).
+For detailed information about this version, refer to the list below. For information on how to upgrade from the previous version, read the [migration guide](https://launchdarkly.com/docs/sdk/server-side/dotnet/migration-7-to-8?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog).
 
 ### Added:
 - A new `Migration` type which provides an out-of-the-box configurable migration framework.
@@ -326,7 +326,7 @@ For detailed information about this version, refer to the list below. For inform
 ## [7.0.0] - 2022-12-07
 The latest version of this SDK supports LaunchDarkly's new custom contexts feature. Contexts are an evolution of a previously-existing concept, "users." Contexts let you create targeting rules for feature flags based on a variety of different information, including attributes pertaining to users, organizations, devices, and more. You can even combine contexts to create "multi-contexts." 
 
-For detailed information about this version, please refer to the list below. For information on how to upgrade from the previous version, please read the [migration guide](https://docs.launchdarkly.com/sdk/server-side/dotnet/migration-6-to-7).
+For detailed information about this version, please refer to the list below. For information on how to upgrade from the previous version, please read the [migration guide](https://launchdarkly.com/docs/sdk/server-side/dotnet/migration-6-to-7?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog).
 
 ### Added:
 - In `LaunchDarkly.Sdk`, the types `Context` and `ContextKind` define the new context model.
@@ -359,7 +359,7 @@ For detailed information about this version, please refer to the list below. For
 
 ## [6.3.3] - 2022-10-24
 ### Fixed:
-- Fixed a bug in the parsing of string values in feature flags and user attributes when they were referenced with date/time operators in a targeting rule. As described in [LaunchDarkly documentation](https://docs.launchdarkly.com/sdk/concepts/flag-types#representing-datetime-values), such values must use the RFC3339 date/time format; the SDK was also accepting strings in other formats (for instance, ones that did not have a time or a time zone), which would cause undefined behavior inconsistent with evaluations done by other LaunchDarkly services. This fix ensures that all targeting rules that reference an invalid date/time value are a non-match, and does not affect how the SDK treats values that are in the correct format.
+- Fixed a bug in the parsing of string values in feature flags and user attributes when they were referenced with date/time operators in a targeting rule. As described in [LaunchDarkly documentation](https://launchdarkly.com/docs/sdk/concepts/flag-types?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog#representing-datetime-values), such values must use the RFC3339 date/time format; the SDK was also accepting strings in other formats (for instance, ones that did not have a time or a time zone), which would cause undefined behavior inconsistent with evaluations done by other LaunchDarkly services. This fix ensures that all targeting rules that reference an invalid date/time value are a non-match, and does not affect how the SDK treats values that are in the correct format.
 
 ## [6.3.2] - 2022-02-04
 ### Fixed:
@@ -409,7 +409,7 @@ There are no functional changes in the SDK in this release; its only purpose is 
 - The SDK now supports the ability to control the proportion of traffic allocation to an experiment. This works in conjunction with a new platform feature now available to early access customers.
 
 ## [6.0.0] - 2021-06-09
-This is a major rewrite that introduces a cleaner API design, adds new features, and makes the SDK code easier to maintain and extend. See the [.NET 5.x to 6.0 migration guide](https://docs.launchdarkly.com/sdk/server-side/dotnet/migration-5-to-6) for an in-depth look at the changes in 6.0.0; the following is a summary.
+This is a major rewrite that introduces a cleaner API design, adds new features, and makes the SDK code easier to maintain and extend. See the [.NET 5.x to 6.0 migration guide](https://launchdarkly.com/docs/sdk/server-side/dotnet/migration-5-to-6?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog) for an in-depth look at the changes in 6.0.0; the following is a summary.
 
 ### Added:
 - You can tell the SDK to notify you whenever a feature flag&#39;s configuration has changed (either in general, or in terms of its result for a specific user), using `LdClient.FlagTracker`.
@@ -485,7 +485,7 @@ Other than the configuration methods, there are no changes to SDK functionality 
 
 ### Changed:
 - The components "feature store" and "update processor" are being renamed to "data store" and "data source". The interfaces for these are still called `IFeatureStore` and `IUpdateProcessor` for backward compatibility, but the newer configuration methods use the new names. The interfaces will be renamed in the next major version.
-- In the newer API, the mode formerly named "LDD" (LaunchDarkly daemon), where the SDK [reads feature flags from a database](https://docs.launchdarkly.com/sdk/concepts/feature-store#using-a-persistent-feature-store-without-connecting-to-launchdarkly) that is populated by the LaunchDarkly Relay Proxy or some other process, has been renamed to [`ExternalUpdatesOnly`](http://launchdarkly.github.io/dotnet-server-sdk/html/P_LaunchDarkly_Client_Components_ExternalUpdatesOnly.htm). It is now an option for the [`DataSource`](http://launchdarkly.github.io/dotnet-server-sdk/html/M_LaunchDarkly_Client_IConfigurationBuilder_DataSource.htm) configuration method.
+- In the newer API, the mode formerly named "LDD" (LaunchDarkly daemon), where the SDK [reads feature flags from a database](https://launchdarkly.com/docs/sdk/concepts/data-stores?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog#using-a-persistent-feature-store-without-connecting-to-launchdarkly) that is populated by the LaunchDarkly Relay Proxy or some other process, has been renamed to [`ExternalUpdatesOnly`](http://launchdarkly.github.io/dotnet-server-sdk/html/P_LaunchDarkly_Client_Components_ExternalUpdatesOnly.htm). It is now an option for the [`DataSource`](http://launchdarkly.github.io/dotnet-server-sdk/html/M_LaunchDarkly_Client_IConfigurationBuilder_DataSource.htm) configuration method.
 
 ### Deprecated:
 - In `IConfigurationBuilder`: all methods for setting individual properties related to streaming, polling, events, and HTTP configuration; also, the `UseLdd` option (see above).
@@ -685,7 +685,7 @@ The NuGet package name and assembly name will also change. In the 5.6.3 release,
 
 ## [5.2.0] - 2018-07-27
 ### Added:
-- New configuration property `UseLdd` allows the client to use the "LaunchDarkly Daemon", i.e. getting feature flag data from a store that is updated by an [`ld-relay`](https://docs.launchdarkly.com/home/relay-proxy) instance. However, this will not be usable until the Redis feature store integration is released (soon).
+- New configuration property `UseLdd` allows the client to use the "LaunchDarkly Daemon", i.e. getting feature flag data from a store that is updated by an [`ld-relay`](https://launchdarkly.com/docs/sdk/relay-proxy?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog) instance. However, this will not be usable until the Redis feature store integration is released (soon).
 
 ### Changed:
 - If you attempt to evaluate a flag before the client has established a connection, but you are using a feature store that has already been populated, the client will now use the last known values from the store instead of returning default values.
@@ -751,7 +751,7 @@ The NuGet package name and assembly name will also change. In the 5.6.3 release,
 
 ### Removed
 - Obsolete/deprecated methods have been removed.
-- Removed `Configuration.WithLoggerFactory` since the logging framework has changed. For more details on setting up logging, see [here](https://docs.launchdarkly.com/docs/dotnet-sdk-reference#section-logging).
+- Removed `Configuration.WithLoggerFactory` since the logging framework has changed. For more details on setting up logging, see [here](https://launchdarkly.com/docs/sdk/server-side/dotnet?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog#section-logging).
 
 ## [3.6.1] - 2018-02-21
 ### Fixed
@@ -768,7 +768,7 @@ The NuGet package name and assembly name will also change. In the 5.6.3 release,
 
 ## [3.5.0] - 2018-01-29
 ### Added
-- Support for specifying [private user attributes](https://docs.launchdarkly.com/home/users/attributes#creating-private-user-attributes) in order to prevent user attributes from being sent in analytics events back to LaunchDarkly. See the `AllAttributesPrivate` and `PrivateAttributeNames` methods on `Configuration` as well as the `AndPrivateX` methods on `User`.
+- Support for specifying [private user attributes](https://launchdarkly.com/docs/home/flags/context-attributes?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog#creating-private-user-attributes) in order to prevent user attributes from being sent in analytics events back to LaunchDarkly. See the `AllAttributesPrivate` and `PrivateAttributeNames` methods on `Configuration` as well as the `AndPrivateX` methods on `User`.
 
 ### Changed
 - The stream connection will now restart when a large feature flag update fails repeatedly to ensure that the client is using most recent flag values.
@@ -866,7 +866,7 @@ The NuGet package name and assembly name will also change. In the 5.6.3 release,
 ### Added
 - Support for multivariate feature flags. New methods `StringVariation`, `JsonVariation` and `IntVariation` and `FloatVariation` for multivariates.
 - New `AllFlags` method returns all flag values for a specified user.
-- New `SecureModeHash` function computes a hash suitable for the new LaunchDarkly [JavaScript client's secure mode feature](https://docs.launchdarkly.com/sdk/features/secure-mode#configuring-secure-mode-in-the-javascript-client-side-sdk).
+- New `SecureModeHash` function computes a hash suitable for the new LaunchDarkly [JavaScript client's secure mode feature](https://launchdarkly.com/docs/sdk/features/secure-mode?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=dotnet_sdk&utm_content=dotnet_core_changelog#configuring-secure-mode-in-the-javascript-client-side-sdk).
 
 ### Changed
 - LdClient now implements a new interface: ILdClient

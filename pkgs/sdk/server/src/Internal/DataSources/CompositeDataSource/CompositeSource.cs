@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using LaunchDarkly.Logging;
+using LaunchDarkly.Sdk.Internal;
 using LaunchDarkly.Sdk.Server.Interfaces;
 using LaunchDarkly.Sdk.Server.Subsystems;
 
@@ -129,8 +130,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _disableableTracker.DisablePreviouslyTracked();
 
                 // dispose of the current data source
-                _currentDataSource?.Dispose();
-                _currentDataSource = null;
+                DisposeCurrentDataSourceUnderLock();
                 _currentEntry = default;
                 _disposed = true;
             }
@@ -203,11 +203,28 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     action();
                 }
-                catch
+                catch (Exception e)
                 {
                     // Continue processing remaining actions even if one fails
-                    // TODO: need to add logging, will add in next PR
+                    LogHelpers.LogException(_log, _compositeDescription + " failed to process an action", e);
                 }
+            }
+        }
+
+        // Disposes of the current data source and clears it. The data source is cleared even if
+        // its Dispose throws, so that the composite does not go on treating it as current.
+        // This method must only be called while holding _lock.
+        private void DisposeCurrentDataSourceUnderLock()
+        {
+            var dataSource = _currentDataSource;
+            _currentDataSource = null;
+            try
+            {
+                dataSource?.Dispose();
+            }
+            catch (Exception e)
+            {
+                LogHelpers.LogException(_log, _compositeDescription + " failed to dispose of " + dataSource, e);
             }
         }
 
@@ -234,27 +251,22 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 return;
             }
             
-            IReadOnlyList<IDataSourceObserver> observers;
-            // Conditionally add the action applier if we have one
-            if (entry.ActionApplierFactory != null)
-            {
-                var observersList = new List<IDataSourceObserver>();
-                var actionApplier = entry.ActionApplierFactory(this);
-                observersList.Add(actionApplier);
-                observers = observersList;
-            }
-            else
-            {
-                observers = Array.Empty<IDataSourceObserver>();
-            }
-
             // here we wrap the sink in observability so that we can trigger actions, the sanitized sink is
             // invoked before the observers to ensure actions don't trigger before data can propagate
+            var observers = new List<IDataSourceObserver>();
             var observableUpdates = new ObservableDataSourceUpdates(_sanitizedUpdateSink, observers);
             var disableableUpdates = _disableableTracker.WrapAndTrack(observableUpdates);
-            
+
             _currentEntry = entry;
             _currentDataSource = entry.Factory(disableableUpdates);
+
+            // The action applier is created only once the data source exists. If the factory throws, no
+            // applier is left behind to act on whichever data source becomes current later. The data source
+            // has not been started yet, so it cannot have reported anything to the applier.
+            if (entry.ActionApplierFactory != null)
+            {
+                observers.Add(entry.ActionApplierFactory(this));
+            }
         }
 
         #region ICompositeSourceActionable
@@ -341,8 +353,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     _disableableTracker.DisablePreviouslyTracked();
 
                     // dispose of the current data source
-                    _currentDataSource?.Dispose();
-                    _currentDataSource = null;
+                    DisposeCurrentDataSourceUnderLock();
 
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
@@ -368,8 +379,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     // necessary to avoid a cascade of actions leading to callbacks leading to actions, etc.
                     _disableableTracker.DisablePreviouslyTracked();
 
-                    _currentDataSource?.Dispose();
-                    _currentDataSource = null;
+                    DisposeCurrentDataSourceUnderLock();
 
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
@@ -398,8 +408,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     // moving always disconnects the current source
                     _disableableTracker.DisablePreviouslyTracked();
 
-                    _currentDataSource?.Dispose();
-                    _currentDataSource = null;
+                    DisposeCurrentDataSourceUnderLock();
 
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);

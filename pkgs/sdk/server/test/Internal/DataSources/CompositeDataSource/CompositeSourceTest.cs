@@ -540,6 +540,64 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             singleSource.Dispose();
         }
 
+        [Fact]
+        public void DataSourceThatThrowsOnDisposeDoesNotStopTheCompositeFromMovingOn()
+        {
+            var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
+            ActionApplierFactory actionApplierFactory = (actionable) => new MockActionApplier(actionable);
+
+            SourceFactory throwingSourceFactory = (updatesSink) =>
+                new MockDataSourceWithStatusSequence(new[] { DataSourceState.Interrupted })
+                {
+                    UpdateSink = updatesSink,
+                    ThrowOnDispose = true
+                };
+            SourceFactory validSourceFactory = (updatesSink) =>
+                new MockDataSourceWithStatusSequence(new[] { DataSourceState.Valid })
+                {
+                    UpdateSink = updatesSink
+                };
+
+            var compositeSource = new CompositeSource("test-composite", capturingSink,
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (throwingSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2),
+                    (validSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2)
+                }, TestLogger);
+
+            _ = compositeSource.Start();
+
+            // The first source reports interrupted, and the applier moves on even though disposing of it throws.
+            WaitForStatus(capturingSink, DataSourceState.Valid);
+            Assert.False(compositeSource.IsAtFirst());
+
+            compositeSource.Dispose();
+        }
+
+        [Fact]
+        public async Task FactoryThatThrowsLeavesNoActionApplier()
+        {
+            var appliersCreated = 0;
+            ActionApplierFactory actionApplierFactory = (actionable) =>
+            {
+                appliersCreated++;
+                return new MockActionApplier(actionable);
+            };
+            SourceFactory throwingSourceFactory = (updatesSink) =>
+                throw new InvalidOperationException("the factory failed");
+
+            var compositeSource = new CompositeSource("test-composite", new CapturingDataSourceUpdatesWithHeaders(),
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (throwingSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2)
+                }, TestLogger);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => compositeSource.Start());
+            Assert.Equal(0, appliersCreated);
+
+            compositeSource.Dispose();
+        }
+
         private void WaitForStatus(CapturingDataSourceUpdatesWithHeaders sink, DataSourceState state,
             TimeSpan? timeout = null)
         {
@@ -639,6 +697,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             private readonly TaskCompletionSource<bool> _startCompletionSource;
             private bool _initialized;
             internal IDataSourceUpdatesV2 UpdateSink { get; set; }
+            internal bool ThrowOnDispose { get; set; }
 
             public MockDataSourceWithStatusSequence(DataSourceState[] statusSequence)
             {
@@ -678,7 +737,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             public void Dispose()
             {
-                // Nothing to dispose
+                if (ThrowOnDispose)
+                {
+                    throw new InvalidOperationException("dispose failed");
+                }
             }
         }
 

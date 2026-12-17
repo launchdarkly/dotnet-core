@@ -36,7 +36,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
         private FDv2StreamingDataSource MakeDataSource(
             Uri baseUri = null,
-            FDv2StreamingDataSource.EventSourceCreator eventSourceCreator = null)
+            FDv2StreamingDataSource.EventSourceCreator eventSourceCreator = null,
+            TimeSpan? resetThreshold = null)
         {
             if (baseUri == null)
             {
@@ -53,7 +54,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 baseUri,
                 BriefReconnectDelay,
                 () => Selector.Empty,
-                esc
+                esc,
+                resetThreshold
             );
         }
 
@@ -91,6 +93,41 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         private static string CreateGoodbyeJson(string reason)
         {
             return $@"{{""reason"":""{reason}""}}";
+        }
+
+        [Fact]
+        public async Task HealthyStreamReportsTheResetThresholdWhenItHasLastedLongEnough()
+        {
+            using (var dataSource = MakeDataSource(resetThreshold: TimeSpan.FromMilliseconds(100)))
+            {
+                _ = dataSource.Start();
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent",
+                    CreateServerIntentJson("none", "test-payload", 1)));
+
+                await Task.Delay(TimeSpan.FromMilliseconds(400));
+
+                // The first valid result starts the timer, and the second valid report carries the reset.
+                Assert.Equal(new[] { false, true },
+                    _updateSink.AllStatusDetails.ToArray().Select(d => d.ResetThresholdMet).ToArray());
+            }
+        }
+
+        [Fact]
+        public async Task StreamThatFailsBeforeTheResetThresholdReportsNoReset()
+        {
+            using (var dataSource = MakeDataSource(resetThreshold: TimeSpan.FromMilliseconds(100)))
+            {
+                _ = dataSource.Start();
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent",
+                    CreateServerIntentJson("none", "test-payload", 1)));
+                _mockEventSource.TriggerError(new System.IO.IOException("the stream was dropped"));
+
+                await Task.Delay(TimeSpan.FromMilliseconds(400));
+
+                Assert.DoesNotContain(_updateSink.AllStatusDetails.ToArray(), d => d.ResetThresholdMet);
+            }
         }
 
         [Fact]
@@ -621,7 +658,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(403, status.LastError.Value.StatusCode);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 var result = await startTask;
                 Assert.False(result);
@@ -651,7 +688,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(401, status.LastError.Value.StatusCode);
                 Assert.True(status.LastError.Value.FDv1Fallback, "FDv1Fallback should be true when fallback header is present");
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 var result = await startTask;
                 Assert.False(result);
@@ -730,7 +767,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(401, status.LastError.Value.StatusCode);
                 Assert.False(status.LastError.Value.FDv1Fallback, "FDv1Fallback should be false when fallback header value is false");
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 var result = await startTask;
                 Assert.False(result);
@@ -816,7 +853,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public async Task UnrecoverableHttpError403ReportsOffStatusWithRecoverableFalse()
+        public async Task UnrecoverableHttpError403ReportsOffStatusThatIsRecoverable()
         {
             using (var dataSource = MakeDataSource())
             {
@@ -830,7 +867,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(403, status.LastError.Value.StatusCode);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 var result = await startTask;
                 Assert.False(result);
@@ -839,7 +876,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public async Task UnrecoverableHttpError401ReportsOffStatusWithRecoverableFalse()
+        public async Task UnrecoverableHttpError401ReportsOffStatusThatIsRecoverable()
         {
             using (var dataSource = MakeDataSource())
             {
@@ -853,7 +890,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(401, status.LastError.Value.StatusCode);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 var result = await startTask;
                 Assert.False(result);
@@ -862,7 +899,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public async Task UnrecoverableHttpErrorAfterInitializationReportsOffStatusWithRecoverableFalse()
+        public async Task UnrecoverableHttpErrorAfterInitializationReportsOffStatusThatIsRecoverable()
         {
             using (var dataSource = MakeDataSource())
             {
@@ -885,7 +922,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(403, status.LastError.Value.StatusCode);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
             }
         }
 

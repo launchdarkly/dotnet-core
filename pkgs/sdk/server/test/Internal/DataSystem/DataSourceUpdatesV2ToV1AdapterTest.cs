@@ -26,6 +26,47 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
         }
 
         [Fact]
+        public void SecondSuccessInARowReportsTheResetThreshold()
+        {
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            adapter.Init(MakeDataSet());
+            adapter.UpdateStatus(DataSourceState.Valid, null);
+            adapter.UpdateStatus(DataSourceState.Valid, null);
+
+            Assert.Equal(new[] { false, true, false }, ResetFlags());
+        }
+
+        [Fact]
+        public void InterruptedStartsTheCountOfSuccessesAgain()
+        {
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            adapter.Init(MakeDataSet());
+            adapter.UpdateStatus(DataSourceState.Interrupted, null);
+            adapter.Init(MakeDataSet());
+            adapter.UpdateStatus(DataSourceState.Valid, null);
+
+            Assert.Equal(new[] { false, false, false, true }, ResetFlags());
+        }
+
+        [Fact]
+        public void StatusWithDetailsFromTheSourcePassesThroughAndIsNotCounted()
+        {
+            IDataSourceUpdatesV2 adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            adapter.UpdateStatus(DataSourceState.Valid, null, new StatusDetails());
+            adapter.UpdateStatus(DataSourceState.Valid, null, new StatusDetails());
+            adapter.UpdateStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+
+            Assert.Equal(new[] { false, false, true }, ResetFlags());
+        }
+
+        private bool[] ResetFlags() =>
+            System.Linq.Enumerable.ToArray(
+                System.Linq.Enumerable.Select(_sink.AllStatusDetails, d => d.ResetThresholdMet));
+
+        [Fact]
         public void InitThatTheStoreRejectsReportsNoStatus()
         {
             _sink.AppliesShouldFail = 1;

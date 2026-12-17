@@ -47,6 +47,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
+        public void ReportedResetThresholdResetsTheParkCount()
+        {
+            var actionable = new RecordingActionable();
+            var group = FDv2DataSource.CreateSynchronizerApplierGroup(actionable, TestLogger,
+                TimeSpan.FromHours(1), TimeSpan.FromHours(1));
+
+            group.UpdateStatus(DataSourceState.Valid, null);
+            group.UpdateStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+
+            Assert.Equal(new List<string> { "ResetCurrentParkCount" }, actionable.Calls);
+        }
+
+        [Fact]
         public void DirectiveRetiresTheGroupBeforeAnyOtherMemberActs()
         {
             var actionable = new RecordingActionable();

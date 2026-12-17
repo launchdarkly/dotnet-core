@@ -16,8 +16,26 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
     internal static partial class FDv2DataSource
     {
         /// <summary>
+        /// The timings of an FDv2 data source. The defaults are the ones the SDK uses; tests shorten them.
+        /// </summary>
+        internal sealed class Timings
+        {
+            public TimeSpan StartupFallbackTimeout { get; set; } = DefaultStartupFallbackTimeout;
+            public TimeSpan InterruptedFallbackTimeout { get; set; } = DefaultInterruptedFallbackTimeout;
+            public TimeSpan ValidRecoveryTimeout { get; set; } = DefaultValidRecoveryTimeout;
+            public TimeSpan RecheckInterval { get; set; } = DefaultRecheckInterval;
+            public ParkPolicy ParkPolicy { get; set; } = ParkPolicy.Default;
+        }
+
+        /// <summary>
         /// Creates a new FDv2 data source.
         /// </summary>
+        /// <remarks>
+        /// A synchronizer that fails in a way that retrying will not fix, such as with an HTTP 401, is parked:
+        /// it is not used again until its park delay has passed. That applies to the FDv2 synchronizers and to
+        /// the FDv1 fallback synchronizer, each within its own list. While every synchronizer in a list is
+        /// parked, that list waits for the first one to become usable again.
+        /// </remarks>
         /// <param name="updatesSink">the sink that receives updates from the active source</param>
         /// <param name="initializers">List of data source factories used for initialization</param>
         /// <param name="synchronizers">List of data source factories used for synchronization</param>
@@ -25,7 +43,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// <param name="logger">the logger instance to use</param>
         /// <param name="startupFallbackTimeout">how long a synchronizer may go without providing data, before any
         /// data has been applied, before the data source falls back to the next synchronizer; null for the
-        /// default of 10 seconds</param>
+        /// timing in <paramref name="timings"/></param>
+        /// <param name="timings">the timings to use; null for the defaults</param>
         /// <returns>a new data source instance</returns>
         public static IDataSource CreateFDv2DataSource(
             IDataSourceUpdatesV2 updatesSink,
@@ -33,9 +52,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             IList<SourceFactory> synchronizers,
             IList<SourceFactory> fdv1Synchronizers,
             Logger logger,
-            TimeSpan? startupFallbackTimeout = null)
+            TimeSpan? startupFallbackTimeout = null,
+            Timings timings = null)
         {
             var sublogger = logger.SubLogger(LogNames.FDv2DataSourceSubLog);
+            timings = timings ?? new Timings();
+            var idleEntry = CreateIdleEntry(sublogger);
 
             // The flow-control appliers (fast-fallback, blacklist, and the synchronizer appliers)
             // each watch for the FDv1 directive on their inputs and bail when it is set, so the
@@ -47,16 +69,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             ActionApplierFactory fastFallbackApplierFactory = (actionable) => new ActionApplierFastFallback(actionable);
             ActionApplierFactory fdv1SynchronizerApplierFactory =
                 (actionable) => CreateSynchronizerApplierGroup(actionable, sublogger,
-                    DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout);
+                    timings.InterruptedFallbackTimeout, timings.ValidRecoveryTimeout,
+                    recheckInterval: timings.RecheckInterval);
 
             // Before any data has been applied, a synchronizer that stays silent is abandoned after a short
             // startup timeout, if another synchronizer can take over.
             var dataAppliedObserver = new DataAppliedObserver();
             ActionApplierFactory synchronizerApplierFactory =
                 (actionable) => CreateSynchronizerApplierGroup(actionable, sublogger,
-                    DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout,
+                    timings.InterruptedFallbackTimeout, timings.ValidRecoveryTimeout,
                     () => dataAppliedObserver.DataApplied,
-                    startupFallbackTimeout ?? DefaultStartupFallbackTimeout);
+                    startupFallbackTimeout ?? timings.StartupFallbackTimeout,
+                    timings.RecheckInterval);
 
             // The FDv1 fallback applier is phase-agnostic: when the directive is observed it
             // calls BlockAll(FDv2) to remove every FDv2 entry from the outer list, then GoToNext
@@ -118,7 +142,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                                 CompositeEntryKind.FDv2));
                         }
 
-                        return new CompositeSource("Synchronizers", sink, synchronizersFactoryTuples, sublogger);
+                        return new CompositeSource("Synchronizers", sink, synchronizersFactoryTuples, sublogger,
+                            parkPolicy: timings.ParkPolicy, idleEntry: idleEntry);
                     },
                     (actionable) => new CompositeObserver(dataAppliedObserver, synchronizationObserver,
                         fdv1FallbackApplierFactory(actionable)),
@@ -144,7 +169,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                                 CompositeEntryKind.FDv2));
                         }
 
-                        return new CompositeSource("FDv1FallbackSynchronizers", sink, fdv1SynchronizersFactoryTuples, sublogger);
+                        return new CompositeSource("FDv1FallbackSynchronizers", sink, fdv1SynchronizersFactoryTuples,
+                            sublogger, parkPolicy: timings.ParkPolicy, idleEntry: idleEntry);
                     },
                     (applier) => fallbackSynchronizationObserver,
                     CompositeEntryKind.FDv1Fallback

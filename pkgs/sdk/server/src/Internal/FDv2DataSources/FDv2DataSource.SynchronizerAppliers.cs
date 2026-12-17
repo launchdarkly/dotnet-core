@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using LaunchDarkly.Logging;
+using LaunchDarkly.Sdk.Internal.Http;
 using LaunchDarkly.Sdk.Server.Interfaces;
 using LaunchDarkly.Sdk.Server.Internal.DataSources;
 
@@ -13,36 +14,58 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         internal static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
 
         /// <summary>
-        /// Creates the action appliers for a synchronizer. They fall back to the next synchronizer when the
-        /// current one is off, stays interrupted for too long, or provides no data in time during startup, and
-        /// they recover to the first synchronizer when a later one stays valid for long enough.
+        /// How often a condition that has been met, but could not move the composite because no other
+        /// synchronizer was usable, is checked again.
         /// </summary>
+        internal static readonly TimeSpan DefaultRecheckInterval = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// Creates the action appliers for a synchronizer.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// They park the synchronizer when it fails in a way that retrying will not fix, and the composite then
+        /// starts the next synchronizer. They fall back to the next synchronizer when the current one stays
+        /// interrupted for too long, or provides no data in time during startup, and they recover to the most
+        /// preferred synchronizer when a later one stays valid for long enough.
+        /// </para>
+        /// <para>
+        /// A fallback or recovery that is due when no other synchronizer can take over does not move the
+        /// composite. It is checked again periodically while its condition still holds.
+        /// </para>
+        /// </remarks>
         /// <param name="actionable">the composite that the appliers move</param>
         /// <param name="logger">the logger instance to use</param>
         /// <param name="interruptedFallbackTimeout">how long the synchronizer may stay interrupted</param>
         /// <param name="validRecoveryTimeout">how long a synchronizer that is not the first must stay valid
-        /// before the appliers recover to the first one</param>
+        /// before the appliers recover to the most preferred one</param>
         /// <param name="hasDataBeenApplied">reports whether the data system has applied any data; null for no
         /// startup fallback</param>
         /// <param name="startupFallbackTimeout">how long the synchronizer may go without providing data while
         /// the data system has none</param>
+        /// <param name="recheckInterval">how often a condition that could not move the composite is checked
+        /// again; null for the default</param>
         /// <returns>the appliers, as a group</returns>
         internal static ActionApplierGroup CreateSynchronizerApplierGroup(ICompositeSourceActionable actionable,
             Logger logger, TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout,
-            Func<bool> hasDataBeenApplied = null, TimeSpan startupFallbackTimeout = default)
+            Func<bool> hasDataBeenApplied = null, TimeSpan startupFallbackTimeout = default,
+            TimeSpan? recheckInterval = null)
         {
+            var recheck = recheckInterval ?? DefaultRecheckInterval;
             var memberFactories = new List<Func<ActionApplierGroup, ActionApplierGroupMember>>
             {
                 group => new ActionApplierYieldToDirective(group),
-                group => new ActionApplierFallBackWhenOff(group)
+                group => new ActionApplierPark(group)
             };
             if (hasDataBeenApplied != null)
             {
                 memberFactories.Add(group =>
-                    new ActionApplierStartupFallback(group, hasDataBeenApplied, startupFallbackTimeout));
+                    new ActionApplierStartupFallback(group, hasDataBeenApplied, startupFallbackTimeout, recheck));
             }
-            memberFactories.Add(group => new ActionApplierInterruptedFallback(group, interruptedFallbackTimeout));
-            memberFactories.Add(group => new ActionApplierRecovery(group, validRecoveryTimeout));
+            memberFactories.Add(group =>
+                new ActionApplierInterruptedFallback(group, interruptedFallbackTimeout, recheck));
+            memberFactories.Add(group => new ActionApplierRecovery(group, validRecoveryTimeout, recheck));
+            memberFactories.Add(group => new ActionApplierParkCountReset(group));
 
             return new ActionApplierGroup(actionable, logger, memberFactories.ToArray());
         }
@@ -58,12 +81,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     group => new ActionApplierWaitForUnpark(group)));
 
         // Disposes the current source and starts the next one.
-        private static void FallBackToNext(ICompositeSourceActionable actionable, bool blockCurrent)
+        private static void FallBackToNext(ICompositeSourceActionable actionable)
         {
-            if (blockCurrent)
-            {
-                actionable.BlockCurrent();
-            }
             actionable.DisposeCurrent();
             actionable.GoToNext();
             actionable.StartCurrent();
@@ -92,23 +111,36 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         /// <summary>
-        /// Falls back to the next source at once when the source is off. A source that is off with an error
-        /// that is not recoverable is not used again.
+        /// Parks the source when it fails in a way that retrying will not fix, and has the composite start the
+        /// next source after a short delay.
         /// </summary>
-        internal sealed class ActionApplierFallBackWhenOff : ActionApplierGroupMember
+        /// <remarks>
+        /// That is the case when the source is off, since a source that is off has stopped itself, and when it
+        /// reports an HTTP error that is not expected to clear on its own, such as a 401. It comes before the
+        /// fallback members, so that such a failure parks the source instead of starting a fallback timer.
+        /// </remarks>
+        internal sealed class ActionApplierPark : ActionApplierGroupMember
         {
-            public ActionApplierFallBackWhenOff(ActionApplierGroup group) : base(group)
+            public ActionApplierPark(ActionApplierGroup group) : base(group)
             {
             }
 
             internal override void OnStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
             {
-                if (newState == DataSourceState.Off)
+                if (newState == DataSourceState.Off || IsUnexpectedFailure(newError))
                 {
-                    var blockCurrent = newError != null && !newError.Value.Recoverable;
-                    Group.TryMove(actionable => FallBackToNext(actionable, blockCurrent));
+                    Group.TryMove(actionable =>
+                    {
+                        actionable.ParkCurrent(newError);
+                        actionable.DisposeCurrent();
+                        actionable.StartNextAfterFailoverDelay();
+                    });
                 }
             }
+
+            private static bool IsUnexpectedFailure(DataSourceStatus.ErrorInfo? error) =>
+                error?.Kind == DataSourceStatus.ErrorKind.ErrorResponse &&
+                HttpErrors.ClassifyHttpFailure(error.Value.StatusCode) == FailureClass.Unexpected;
         }
 
         /// <summary>
@@ -120,13 +152,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             private readonly Func<bool> _hasDataBeenApplied;
             private readonly TimeSpan _timeout;
             private readonly TimedCondition _timer;
+            private readonly TimedCondition _recheck;
 
             public ActionApplierStartupFallback(ActionApplierGroup group, Func<bool> hasDataBeenApplied,
-                TimeSpan timeout) : base(group)
+                TimeSpan timeout, TimeSpan recheckInterval) : base(group)
             {
                 _hasDataBeenApplied = hasDataBeenApplied ?? throw new ArgumentNullException(nameof(hasDataBeenApplied));
                 _timeout = timeout;
                 _timer = group.CreateTimer(timeout, OnTimeout);
+                _recheck = group.CreateTimer(recheckInterval, OnTimeout);
 
                 // A group is created each time its source becomes the current source, so this times the source
                 // from when it is started.
@@ -140,27 +174,40 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             {
                 if (newState == DataSourceState.Valid)
                 {
-                    _timer.Disarm();
+                    Stop();
                 }
             }
 
             internal override void OnData()
             {
+                Stop();
+            }
+
+            private void Stop()
+            {
                 _timer.Disarm();
+                _recheck.Disarm();
             }
 
             private void OnTimeout()
             {
-                // With no other source, the current source keeps running.
-                if (_hasDataBeenApplied() || !Group.Actionable.HasOtherSource())
+                if (_hasDataBeenApplied())
                 {
+                    return;
+                }
+
+                // With no other source, the current source keeps running, and the condition is checked again
+                // in case another source becomes usable.
+                if (!Group.Actionable.HasOtherSource())
+                {
+                    _recheck.Arm();
                     return;
                 }
 
                 Group.Logger.Info(
                     "Current data source has not provided data within {0} seconds of starting, falling back to next source.",
                     _timeout.TotalSeconds);
-                Group.TryMove(actionable => FallBackToNext(actionable, false));
+                Group.TryMove(FallBackToNext);
             }
         }
 
@@ -171,11 +218,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         {
             private readonly TimeSpan _timeout;
             private readonly TimedCondition _timer;
+            private readonly TimedCondition _recheck;
 
-            public ActionApplierInterruptedFallback(ActionApplierGroup group, TimeSpan timeout) : base(group)
+            // True once the timeout has passed while no other source could take over. A later interruption
+            // does not start the timeout again; only a status other than interrupted ends this.
+            private bool _rechecking;
+
+            public ActionApplierInterruptedFallback(ActionApplierGroup group, TimeSpan timeout,
+                TimeSpan recheckInterval) : base(group)
             {
                 _timeout = timeout;
                 _timer = group.CreateTimer(timeout, OnTimeout);
+                _recheck = group.CreateTimer(recheckInterval, OnTimeout);
             }
 
             internal override void OnStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
@@ -184,22 +238,120 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 {
                     case DataSourceState.Interrupted:
                         // Arming an armed timer keeps its deadline, so repeated interruptions keep the first one.
-                        _timer.Arm();
+                        if (!_rechecking)
+                        {
+                            _timer.Arm();
+                        }
                         break;
                     case DataSourceState.Off:
                         break;
                     default:
                         _timer.Disarm();
+                        _recheck.Disarm();
+                        _rechecking = false;
                         break;
                 }
             }
 
             private void OnTimeout()
             {
+                // With no other source, the current source keeps running. Falling back to the same source would
+                // only restart it.
+                if (!Group.Actionable.HasOtherSource())
+                {
+                    _rechecking = true;
+                    _recheck.Arm();
+                    return;
+                }
+
                 Group.Logger.Warn(
                     "Current data source has been interrupted for more than {0} minutes, falling back to next source.",
                     _timeout.TotalMinutes);
-                Group.TryMove(actionable => FallBackToNext(actionable, false));
+                Group.TryMove(FallBackToNext);
+            }
+        }
+
+        /// <summary>
+        /// Recovers to the most preferred source when a source that is not the first stays valid for a timeout.
+        /// </summary>
+        /// <remarks>
+        /// The timeout starts whenever the source is not first in the list, whether or not a more preferred
+        /// source can be used at that moment. A more preferred source may be parked, and its park may end before
+        /// the timeout does. Whether one can be used is checked when the timeout ends, and again periodically
+        /// while the source stays valid.
+        /// </remarks>
+        internal sealed class ActionApplierRecovery : ActionApplierGroupMember
+        {
+            private readonly TimeSpan _timeout;
+            private readonly TimedCondition _timer;
+            private readonly TimedCondition _recheck;
+
+            // True once the timeout has passed while no more preferred source was usable. A later valid status
+            // does not start the timeout again; only a status other than valid ends this.
+            private bool _rechecking;
+
+            public ActionApplierRecovery(ActionApplierGroup group, TimeSpan timeout, TimeSpan recheckInterval)
+                : base(group)
+            {
+                _timeout = timeout;
+                _timer = group.CreateTimer(timeout, OnTimeout);
+                _recheck = group.CreateTimer(recheckInterval, OnTimeout);
+            }
+
+            internal override void OnStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            {
+                switch (newState)
+                {
+                    case DataSourceState.Valid:
+                        if (!_rechecking && !Group.Actionable.IsAtFirst())
+                        {
+                            _timer.Arm();
+                        }
+                        break;
+                    case DataSourceState.Off:
+                        break;
+                    default:
+                        _timer.Disarm();
+                        _recheck.Disarm();
+                        _rechecking = false;
+                        break;
+                }
+            }
+
+            private void OnTimeout()
+            {
+                if (!Group.Actionable.HasMorePreferredEligible())
+                {
+                    _rechecking = true;
+                    _recheck.Arm();
+                    return;
+                }
+
+                Group.Logger.Info(
+                    "Current data source has been valid for more than {0} minutes, recovering to primary source.",
+                    _timeout.TotalMinutes);
+                Group.TryMove(actionable =>
+                {
+                    actionable.DisposeCurrent();
+                    actionable.GoToFirst();
+                    actionable.StartCurrent();
+                });
+            }
+        }
+
+        /// <summary>
+        /// Resets the park count of the source's entry when the source reports that its reset threshold is met,
+        /// so that its next park is the first in a row. A source that never reports it keeps its park count.
+        /// </summary>
+        internal sealed class ActionApplierParkCountReset : ActionApplierGroupMember
+        {
+            public ActionApplierParkCountReset(ActionApplierGroup group) : base(group)
+            {
+            }
+
+            internal override void OnResetThresholdMet()
+            {
+                Group.Actionable.ResetCurrentParkCount();
             }
         }
 
@@ -224,52 +376,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             private void OnWaitOver()
             {
-                Group.TryMove(actionable =>
-                {
-                    actionable.DisposeCurrent();
-                    actionable.GoToFirst();
-                    actionable.StartCurrent();
-                });
-            }
-        }
-
-        /// <summary>
-        /// Recovers to the first source when a source that is not the first stays valid for a timeout.
-        /// </summary>
-        internal sealed class ActionApplierRecovery : ActionApplierGroupMember
-        {
-            private readonly TimeSpan _timeout;
-            private readonly TimedCondition _timer;
-
-            public ActionApplierRecovery(ActionApplierGroup group, TimeSpan timeout) : base(group)
-            {
-                _timeout = timeout;
-                _timer = group.CreateTimer(timeout, OnTimeout);
-            }
-
-            internal override void OnStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
-            {
-                switch (newState)
-                {
-                    case DataSourceState.Valid:
-                        if (!Group.Actionable.IsAtFirst())
-                        {
-                            _timer.Arm();
-                        }
-                        break;
-                    case DataSourceState.Off:
-                        break;
-                    default:
-                        _timer.Disarm();
-                        break;
-                }
-            }
-
-            private void OnTimeout()
-            {
-                Group.Logger.Info(
-                    "Current data source has been valid for more than {0} minutes, recovering to primary source.",
-                    _timeout.TotalMinutes);
                 Group.TryMove(actionable =>
                 {
                     actionable.DisposeCurrent();

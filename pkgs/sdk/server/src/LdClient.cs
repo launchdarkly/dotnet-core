@@ -99,9 +99,11 @@ namespace LaunchDarkly.Sdk.Server
         /// temporary service outage. In this case, <see cref="Initialized"/> will be false, and the
         /// <see cref="DataSourceStatusProvider"/> will return a state of <see cref="DataSourceState.Initializing"/>,
         /// indicating that the SDK will still continue trying to connect in the background. </description></item>
-        /// <item><description> It has encountered an unrecoverable error. In this case,
+        /// <item><description> Its data source has stopped permanently. In this case,
         /// <see cref="Initialized"/> will be false, and the <see cref="DataSourceStatusProvider"/> will
-        /// return a state of <see cref="DataSourceState.Off"/>. </description></item>
+        /// return a state of <see cref="DataSourceState.Off"/>. The SDK's own data sources do not stop because
+        /// of an HTTP or network error, including an invalid SDK key: they keep retrying, so in that case the
+        /// constructor returns when the start wait time has passed. </description></item>
         /// </list>
         /// <para>
         /// If you have specified <see cref="ConfigurationBuilder.Offline"/> mode or

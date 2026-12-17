@@ -22,12 +22,27 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
     /// <para>
     /// Change sets that an FDv2 source applies directly pass through with their own flag.
     /// </para>
+    /// <para>
+    /// A data source written for FDv1 does not report when its reset threshold is met, so the adapter does
+    /// that for it. It counts successes in a row, a successful Init or a valid status, and reports the reset
+    /// threshold on the second. An interrupted or off status starts the count again. A status that a data
+    /// source reports with details of its own, as the FDv2 sources do, passes through and is not counted.
+    /// One adapter is created for each data source that is started, so the count covers one run.
+    /// </para>
     /// </remarks>
     internal class DataSourceUpdatesV2ToV1Adapter : IDataSourceUpdates, IDataSourceUpdatesV2, IDataSourceUpdatesHeaders
     {
+        /// <summary>
+        /// The number of successes in a row after which the adapter reports that the reset threshold is met.
+        /// </summary>
+        internal const int ResetThresholdSuccesses = 2;
+
         private readonly IDataSourceUpdatesV2 _destination;
         private readonly bool _shouldPersist;
         private volatile bool _dataSetShouldPersist = true;
+
+        private readonly object _successesLock = new object();
+        private int _consecutiveSuccesses;
 
         public DataSourceUpdatesV2ToV1Adapter(IDataSourceUpdatesV2 sink, bool shouldPersist = true)
         {
@@ -37,8 +52,28 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
 
         public IDataStoreStatusProvider DataStoreStatusProvider => _destination.DataStoreStatusProvider;
 
-        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError) =>
-            _destination.UpdateStatus(newState, newError);
+        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+        {
+            var details = new StatusDetails();
+            lock (_successesLock)
+            {
+                switch (newState)
+                {
+                    case DataSourceState.Valid:
+                        details.ResetThresholdMet = ++_consecutiveSuccesses == ResetThresholdSuccesses;
+                        break;
+                    case DataSourceState.Interrupted:
+                    case DataSourceState.Off:
+                        _consecutiveSuccesses = 0;
+                        break;
+                }
+            }
+
+            // Reported outside the lock. The composite disposes of a data source while holding its own lock, and
+            // the data source may report through here as it shuts down, while a report already in progress may
+            // be waiting for the composite.
+            _destination.UpdateStatus(newState, newError, details);
+        }
 
         public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
             StatusDetails details) =>
@@ -101,7 +136,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
             var applied = _destination.Apply(changeSet);
             if (applied)
             {
-                _destination.UpdateStatus(DataSourceState.Valid, null);
+                UpdateStatus(DataSourceState.Valid, null);
             }
             return applied;
         }

@@ -1354,7 +1354,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var mockActionable = new MockCompositeSourceActionable();
 
             // Create the action applier with test-friendly timeouts
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable,
                 TestLogger,
                 fallbackTimeout,
@@ -1381,7 +1381,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             // Test 2: Valid state should trigger recovery after timeout (when not at first)
             // Each activation of a source gets a new applier, and an applier does not act after it moves the
             // composite, so each case uses a new applier.
-            applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, fallbackTimeout, recoveryTimeout);
             mockActionable.SetIsAtFirst(false);
             applier.UpdateStatus(DataSourceState.Valid, null);
@@ -1400,7 +1400,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             mockActionable.Reset();
 
             // Test 3: Valid state when IsAtFirst() returns true should NOT trigger recovery
-            applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, fallbackTimeout, recoveryTimeout);
             mockActionable.SetIsAtFirst(true);
             applier.UpdateStatus(DataSourceState.Valid, null);
@@ -1428,9 +1428,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Assert.True(mock.CallSequence.Contains(call), "timed out waiting for " + call);
         }
 
-        private FDv2DataSource.ActionApplierTimedFallbackAndRecovery MakeApplierWithStartupFallback(
+        private FDv2DataSource.ActionApplierGroup MakeApplierWithStartupFallback(
             MockCompositeSourceActionable actionable, Func<bool> hasDataBeenApplied, TimeSpan startupFallbackTimeout) =>
-            new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            FDv2DataSource.CreateSynchronizerApplierGroup(
                 actionable,
                 TestLogger,
                 TimeSpan.FromHours(1),
@@ -1557,7 +1557,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         public void ApplierIgnoresStatusesFromItsSourceAfterItFallsBackOnOff()
         {
             var mockActionable = new MockCompositeSourceActionable();
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, TimeSpan.FromHours(1), TimeSpan.FromHours(1));
 
             applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(503, true));
@@ -1571,7 +1571,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         public async Task ApplierIgnoresStatusesFromItsSourceAfterTheInterruptedFallback()
         {
             var mockActionable = new MockCompositeSourceActionable();
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, TimeSpan.FromMilliseconds(20), TimeSpan.FromHours(1));
 
             applier.UpdateStatus(DataSourceState.Interrupted, null);
@@ -1587,7 +1587,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         {
             var mockActionable = new MockCompositeSourceActionable();
             mockActionable.SetIsAtFirst(false);
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(20));
 
             applier.UpdateStatus(DataSourceState.Valid, null);
@@ -1606,7 +1606,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         {
             var mockActionable = new MockCompositeSourceActionable();
             mockActionable.SetIsAtFirst(false);
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(mockActionable, TestLogger,
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
                 TimeSpan.FromMilliseconds(interruptedFallbackMs), TimeSpan.FromMilliseconds(validRecoveryMs));
 
             // The condition of the first status has the shorter timeout. The move shows which condition was met.
@@ -1624,7 +1624,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var mockActionable = new MockCompositeSourceActionable();
             // The startup timeout is later than the deadline of the first interruption, and earlier than a
             // deadline counted from the second interruption.
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(mockActionable, TestLogger,
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
                 TimeSpan.FromMilliseconds(300), TimeSpan.FromHours(1), () => false, TimeSpan.FromMilliseconds(500));
 
             applier.UpdateStatus(DataSourceState.Interrupted, null);

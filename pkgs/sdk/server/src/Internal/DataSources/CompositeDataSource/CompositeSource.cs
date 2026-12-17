@@ -40,6 +40,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         private (SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind) _currentEntry;
         private IDataSource _currentDataSource;
 
+        // The action applier created for the current data source, if it can be retired. It is retired when
+        // the composite stops using that data source, so that its timers cannot act on the composite later.
+        private IRetirable _currentApplier;
+
         /// <summary>
         /// Creates a new <see cref="CompositeSource"/>. Each entry carries an explicit
         /// <see cref="CompositeEntryKind"/> so appliers can express "block every FDv2 entry"
@@ -124,16 +128,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             // state transitions under the shared lock. Any queued actions become no-ops
             // because there is no current data source
             // been disconnected.
+            IRetirable applierToRetire;
             lock (_lock)
             {
                 // cut off all the update proxies that have been handed out first
                 _disableableTracker.DisablePreviouslyTracked();
 
                 // dispose of the current data source
-                DisposeCurrentDataSourceUnderLock();
+                applierToRetire = DisposeCurrentDataSourceUnderLock();
                 _currentEntry = default;
                 _disposed = true;
             }
+            applierToRetire?.Retire();
 
             // report state Off directly to the original sink, bypassing the sanitizer
             // which would map Off to Interrupted (that mapping is only for underlying sources)
@@ -213,11 +219,16 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         // Disposes of the current data source and clears it. The data source is cleared even if
         // its Dispose throws, so that the composite does not go on treating it as current.
+        // Returns the action applier of that data source, if it can be retired. The caller retires
+        // it after releasing _lock, because an applier calls into the composite while holding a lock
+        // of its own, so taking the applier's lock while holding _lock could deadlock.
         // This method must only be called while holding _lock.
-        private void DisposeCurrentDataSourceUnderLock()
+        private IRetirable DisposeCurrentDataSourceUnderLock()
         {
             var dataSource = _currentDataSource;
+            var applier = _currentApplier;
             _currentDataSource = null;
+            _currentApplier = null;
             try
             {
                 dataSource?.Dispose();
@@ -226,6 +237,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             {
                 LogHelpers.LogException(_log, _compositeDescription + " failed to dispose of " + dataSource, e);
             }
+            return applier;
         }
 
         // This method must only be called while holding _lock.
@@ -265,7 +277,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             // has not been started yet, so it cannot have reported anything to the applier.
             if (entry.ActionApplierFactory != null)
             {
-                observers.Add(entry.ActionApplierFactory(this));
+                var applier = entry.ActionApplierFactory(this);
+                observers.Add(applier);
+                _currentApplier = applier as IRetirable;
             }
         }
 
@@ -343,6 +357,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             EnqueueAction(() =>
             {
+                IRetirable applierToRetire;
                 lock (_lock)
                 {
                     String currentDescription = _currentDataSource?.ToString();
@@ -353,11 +368,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     _disableableTracker.DisablePreviouslyTracked();
 
                     // dispose of the current data source
-                    DisposeCurrentDataSourceUnderLock();
+                    applierToRetire = DisposeCurrentDataSourceUnderLock();
 
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
                 }
+                applierToRetire?.Retire();
             });
         }
 
@@ -370,6 +386,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             EnqueueAction(() =>
             {
+                IRetirable applierToRetire;
                 lock (_lock)
                 {
                     // Get description of current source before disposing it
@@ -379,7 +396,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     // necessary to avoid a cascade of actions leading to callbacks leading to actions, etc.
                     _disableableTracker.DisablePreviouslyTracked();
 
-                    DisposeCurrentDataSourceUnderLock();
+                    applierToRetire = DisposeCurrentDataSourceUnderLock();
 
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
@@ -387,8 +404,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     TryFindNextUnderLock();
 
                     String currentDescription = _currentDataSource?.ToString();
-                    logTransition(previousDescription, currentDescription);  
+                    logTransition(previousDescription, currentDescription);
                 }
+                applierToRetire?.Retire();
             });
         }
 
@@ -401,6 +419,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             EnqueueAction(() =>
             {
+                IRetirable applierToRetire;
                 lock (_lock)
                 {
                     String previousDescription = _currentDataSource?.ToString();
@@ -408,7 +427,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     // moving always disconnects the current source
                     _disableableTracker.DisablePreviouslyTracked();
 
-                    DisposeCurrentDataSourceUnderLock();
+                    applierToRetire = DisposeCurrentDataSourceUnderLock();
 
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
@@ -420,6 +439,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
                     logTransition(previousDescription, currentDescription);
                 }
+                applierToRetire?.Retire();
             });
         }
 

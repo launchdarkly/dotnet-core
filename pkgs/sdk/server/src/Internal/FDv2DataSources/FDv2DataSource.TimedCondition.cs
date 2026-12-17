@@ -14,7 +14,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// condition is met, the callback runs while the condition holds the lock object. The condition does not
         /// act on its own: the owner decides what to do in the callback.
         /// </remarks>
-        private sealed class TimedCondition
+        internal sealed class TimedCondition
         {
             private readonly TimeSpan _timeout;
             private readonly object _lock;

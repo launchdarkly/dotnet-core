@@ -620,6 +620,25 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
+        public async Task PollThatAppliesDataReportsValid()
+        {
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() => CreatePollingResponse(
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1)));
+
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                await dataSource.Start();
+
+                _updateSink.Applies.ExpectValue();
+                var status = _updateSink.StatusUpdates.ExpectValue();
+                Assert.Equal(DataSourceState.Valid, status.State);
+                Assert.Null(status.LastError);
+            }
+        }
+
+        [Fact]
         public async Task NotModifiedResponseUpdatesStatusToValid()
         {
             var callCount = 0;
@@ -720,9 +739,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 await dataSource.Start();
                 Assert.True(dataSource.Initialized);
 
-                // First poll should apply data
+                // First poll should apply data and report valid
                 var changeSet = _updateSink.Applies.ExpectValue();
                 Assert.Equal(ChangeSetType.Full, changeSet.Type);
+                Assert.Equal(DataSourceState.Valid, _updateSink.StatusUpdates.ExpectValue().State);
 
                 // Second poll should set status to Interrupted
                 var interruptedStatus = _updateSink.StatusUpdates.ExpectValue();
@@ -814,6 +834,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 // First poll should initialize successfully
                 var changeSet = _updateSink.Applies.ExpectValue();
                 Assert.Equal(ChangeSetType.Full, changeSet.Type);
+                Assert.Equal(DataSourceState.Valid, _updateSink.StatusUpdates.ExpectValue().State);
 
                 // Second poll should set status to Interrupted with InvalidData error
                 var status = _updateSink.StatusUpdates.ExpectValue();
@@ -1077,7 +1098,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 .ReturnsAsync(CreatePollingResponse(
                     CreateServerIntentEvent("none", "test-payload", 1)));
 
-            using (var dataSource = MakeDataSource())
+            // A long poll interval, so that only the first poll happens during the test.
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
             {
                 var startTask = dataSource.Start();
                 var result = await startTask;
@@ -1086,8 +1108,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 var changeSet = _updateSink.Applies.ExpectValue();
                 Assert.Equal(ChangeSetType.None, changeSet.Type);
 
-                // No status update should appear -- the data source remains active and would simply
+                // The only status update is valid: the data source remains active and would simply
                 // poll again on the next tick without falling back.
+                var status = _updateSink.StatusUpdates.ExpectValue();
+                Assert.Equal(DataSourceState.Valid, status.State);
+                Assert.Null(status.LastError);
                 _updateSink.StatusUpdates.ExpectNoValue(TimeSpan.FromMilliseconds(50));
             }
         }
@@ -1169,6 +1194,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 var result = await startTask;
                 Assert.True(result);
                 Assert.True(dataSource.Initialized);
+
+                // The first poll reports valid
+                Assert.Equal(DataSourceState.Valid, _updateSink.StatusUpdates.ExpectValue().State);
 
                 // Wait for second poll to happen and trigger the error
                 await Task.Delay(TimeSpan.FromMilliseconds(100));

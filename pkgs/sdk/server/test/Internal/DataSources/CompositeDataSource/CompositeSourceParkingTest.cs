@@ -159,8 +159,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         [Fact]
         public async Task DisposingTheCompositeWhileIdleCancelsTheWait()
         {
-            // The park is long compared with the pause before the composite is disposed, so that the composite
-            // is still idle then, even when the test runs late on a busy machine.
             var parkDelay = TimeSpan.FromSeconds(2);
             var builds = new BuildRecorder();
             var composite = new CompositeSource("synchronizers", new CapturingDataSourceUpdatesWithHeaders(),
@@ -171,19 +169,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
 
             _ = composite.Start();
-            await builds.WaitFor("a");
-            await Task.Delay(TimeSpan.FromMilliseconds(100));
-            composite.Dispose();
 
-            await Task.Delay(parkDelay + TimeSpan.FromMilliseconds(200));
+            // The pause lets the short delay after the park end, so that the composite is waiting for the park
+            // itself to end when it is disposed.
+            await DisposeAfterAParkThenWait(composite, TimeSpan.FromMilliseconds(200),
+                parkDelay + TimeSpan.FromMilliseconds(300));
+
             Assert.Single(builds.TimesOf("a"));
         }
 
         [Fact]
         public async Task DisposingTheCompositeDuringTheDelayAfterAParkStartsNothing()
         {
-            // The delay is long compared with the pause before the composite is disposed, so that the delay is
-            // still running then, even when the test runs late on a busy machine.
             var failoverDelay = TimeSpan.FromSeconds(2);
             var builds = new BuildRecorder();
             var composite = new CompositeSource("synchronizers", new CapturingDataSourceUpdatesWithHeaders(),
@@ -195,13 +192,33 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
 
             _ = composite.Start();
-            await builds.WaitFor("a");
-            await Task.Delay(TimeSpan.FromMilliseconds(100));
-            composite.Dispose();
+            await DisposeAfterAParkThenWait(composite, TimeSpan.Zero, failoverDelay + TimeSpan.FromMilliseconds(300));
 
-            await Task.Delay(failoverDelay + TimeSpan.FromMilliseconds(200));
             Assert.Equal(new List<string> { "a" }, builds.Names);
         }
+
+        // Disposes of the composite once it has parked an entry and the pause has passed, and then waits.
+        //
+        // This runs apart from the test method. The test runner resumes a test method on one of a few threads
+        // of its own, which other tests can hold for seconds on a busy machine, and by then the composite's
+        // wait would be over.
+        private static Task DisposeAfterAParkThenWait(CompositeSource composite, TimeSpan pause, TimeSpan wait) =>
+            Task.Run(async () =>
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (!composite.TimeUntilEarliestUnpark().HasValue)
+                {
+                    if (DateTime.UtcNow >= deadline)
+                    {
+                        throw new Exception("timed out waiting for an entry to be parked");
+                    }
+                    await Task.Delay(5);
+                }
+
+                await Task.Delay(pause);
+                composite.Dispose();
+                await Task.Delay(wait);
+            });
 
         // Parks the current entry and moves on when its source reports Off.
         private static IDataSourceObserver ParkOnOff(ICompositeSourceActionable actionable) =>
@@ -279,13 +296,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             public async Task<TimeSpan> WaitFor(string name, int count = 1)
             {
-                var deadline = DateTime.UtcNow.AddSeconds(5);
-                while (DateTime.UtcNow < deadline)
+                // The builds are looked at before the clock, so that a caller that resumes after the deadline
+                // still sees a build that happened in time.
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (true)
                 {
                     var times = TimesOf(name);
                     if (times.Count >= count)
                     {
                         return times[count - 1];
+                    }
+                    if (DateTime.UtcNow >= deadline)
+                    {
+                        break;
                     }
                     await Task.Delay(10);
                 }

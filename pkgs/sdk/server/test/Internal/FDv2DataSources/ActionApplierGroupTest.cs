@@ -271,6 +271,30 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Record(nameof(BlockAll));
                 _inner?.BlockAll(kindMatches);
             }
+
+            public bool HasMorePreferredEligibleResult { get; set; } = true;
+
+            public void ParkCurrent(DataSourceStatus.ErrorInfo? error)
+            {
+                Record(nameof(ParkCurrent));
+                _inner?.ParkCurrent(error);
+            }
+
+            public void ResetCurrentParkCount()
+            {
+                Record(nameof(ResetCurrentParkCount));
+                _inner?.ResetCurrentParkCount();
+            }
+
+            public void StartNextAfterFailoverDelay()
+            {
+                Record(nameof(StartNextAfterFailoverDelay));
+                _inner?.StartNextAfterFailoverDelay();
+            }
+
+            public bool HasMorePreferredEligible() => _inner?.HasMorePreferredEligible() ?? HasMorePreferredEligibleResult;
+
+            public TimeSpan? TimeUntilEarliestUnpark() => _inner?.TimeUntilEarliestUnpark();
         }
     }
 }

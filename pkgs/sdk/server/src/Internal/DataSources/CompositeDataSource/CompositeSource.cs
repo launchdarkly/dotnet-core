@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using LaunchDarkly.Logging;
 using LaunchDarkly.Sdk.Internal;
@@ -14,6 +16,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
     /// The SourceFactory delegates are used to create the data sources, and the ActionApplierFactory creates the action appliers that are used
     ///  to apply actions to the composite source as updates are received from the data sources.
     /// </summary>
+    /// <remarks>
+    /// A composite that is given a <see cref="ParkPolicy"/> can park an entry: the entry stays in the list
+    /// but is skipped until its park delay has passed. If it is also given an idle entry, then when every
+    /// entry in the list is parked the idle entry becomes current, and its action applier waits for the
+    /// first entry to become usable again. The list does not know about the idle entry. A composite without
+    /// a park policy never parks an entry, and is exhausted when its list runs out.
+    /// </remarks>
     internal sealed class CompositeSource : IDataSource, ICompositeSourceActionable
     {
         // All mutable state and the internal action queue are protected by this lock.
@@ -31,18 +40,29 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         private readonly IDataSourceUpdatesV2 _originalUpdateSink;
         private readonly IDataSourceUpdatesV2 _sanitizedUpdateSink;
-        private readonly SourcesList<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)> _sourcesList;
+        private readonly SourcesList<CompositeEntry> _sourcesList;
         private readonly DisableableDataSourceUpdatesTracker _disableableTracker;
+
+        // The policy for parking entries, or null if entries are never parked.
+        private readonly ParkPolicy _parkPolicy;
+
+        // The entry that becomes current while every entry in the list is parked, or null if there is none.
+        // It is not in the list.
+        private readonly CompositeEntry _idleEntry;
 
         // Tracks the entry from the sources list that was used to create the current
         // data source instance. This allows operations such as blacklist to remove
-        // the correct factory/action-applier-factory tuple from the list.
-        private (SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind) _currentEntry;
+        // the correct entry from the list. It may also be the idle entry.
+        private CompositeEntry _currentEntry;
         private IDataSource _currentDataSource;
 
         // The action applier created for the current data source, if it can be retired. It is retired when
         // the composite stops using that data source, so that its timers cannot act on the composite later.
         private IRetirable _currentApplier;
+
+        // The pending start of the next entry after a park, if any. While it is pending, no data source is
+        // current and none is started.
+        private CancellationTokenSource _pendingDelayedStart;
 
         /// <summary>
         /// Creates a new <see cref="CompositeSource"/>. Each entry carries an explicit
@@ -56,12 +76,17 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// <param name="factoryTuples">the ordered list of source factories, action applier factories, and entry kinds</param>
         /// <param name="logger">the logger instance to use</param>
         /// <param name="circular">whether to loop off the end of the list back to the start when fallback occurs</param>
+        /// <param name="parkPolicy">how to park entries, or null if entries are never parked</param>
+        /// <param name="idleEntry">the factories of the entry that becomes current while every entry is parked,
+        /// or null for none; only used with a park policy</param>
         public CompositeSource(
             string compositeDescription,
             IDataSourceUpdatesV2 updatesSink,
             IList<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)> factoryTuples,
             Logger logger,
-            bool circular = true)
+            bool circular = true,
+            ParkPolicy parkPolicy = null,
+            (SourceFactory Factory, ActionApplierFactory ActionApplierFactory)? idleEntry = null)
         {
             if (updatesSink is null)
             {
@@ -81,10 +106,17 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             // this tracker is used to disconnect the current source from the updates sink when it is no longer needed.
             _disableableTracker = new DisableableDataSourceUpdatesTracker();
 
-            _sourcesList = new SourcesList<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>(
+            _sourcesList = new SourcesList<CompositeEntry>(
                 circular: circular,
-                initialList: factoryTuples
+                initialList: factoryTuples.Select(t => new CompositeEntry(t.Factory, t.ActionApplierFactory, t.Kind))
             );
+
+            _parkPolicy = parkPolicy;
+            if (parkPolicy != null && idleEntry.HasValue)
+            {
+                _idleEntry = new CompositeEntry(idleEntry.Value.Factory, idleEntry.Value.ActionApplierFactory,
+                    CompositeEntryKind.FDv2);
+            }
         }
 
         /// <summary>
@@ -131,12 +163,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             IRetirable applierToRetire;
             lock (_lock)
             {
+                CancelDelayedStartUnderLock();
+
                 // cut off all the update proxies that have been handed out first
                 _disableableTracker.DisablePreviouslyTracked();
 
                 // dispose of the current data source
                 applierToRetire = DisposeCurrentDataSourceUnderLock();
-                _currentEntry = default;
+                _currentEntry = null;
                 _disposed = true;
             }
             applierToRetire?.Retire();
@@ -243,15 +277,25 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         // This method must only be called while holding _lock.
         private void TryFindNextUnderLock()
         {
-            if (_currentDataSource != null)
+            // While a delayed start is pending, the next entry is started when it ends, not before.
+            if (_currentDataSource != null || _pendingDelayedStart != null)
             {
                 return;
             }
 
-            var entry = _sourcesList.Next();
+            var entry = _parkPolicy is null ? _sourcesList.Next() : _sourcesList.Next(IsEligibleUnderLock);
 
-            if (entry.Factory == null)
+            if (entry is null)
             {
+                // With every remaining entry parked, the idle entry waits for the first one to become usable
+                // again. With nothing parked there is nothing to wait for, so the composite is exhausted as it
+                // would be without an idle entry.
+                if (_idleEntry != null && AnyParkedUnderLock())
+                {
+                    GoIdleUnderLock();
+                    return;
+                }
+
                 // Failed to find a next source, report error and shut down the composite source
                 var errorInfo = new DataSourceStatus.ErrorInfo
                 {
@@ -262,7 +306,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 InternalDispose(errorInfo);
                 return;
             }
-            
+
+            CreateDataSourceUnderLock(entry);
+        }
+
+        // Creates the data source and action applier of an entry and makes them current.
+        // This method must only be called while holding _lock.
+        private void CreateDataSourceUnderLock(CompositeEntry entry)
+        {
             // here we wrap the sink in observability so that we can trigger actions, the sanitized sink is
             // invoked before the observers to ensure actions don't trigger before data can propagate
             var observers = new List<IDataSourceObserver>();
@@ -270,7 +321,23 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var disableableUpdates = _disableableTracker.WrapAndTrack(observableUpdates);
 
             _currentEntry = entry;
-            _currentDataSource = entry.Factory(disableableUpdates);
+            IDataSource dataSource;
+            try
+            {
+                dataSource = entry.Factory(disableableUpdates);
+            }
+            catch (Exception e) when (_parkPolicy != null && entry != _idleEntry)
+            {
+                // There is no action applier yet to act on the failure, so the composite parks the entry
+                // itself and moves on, as it would after an unexpected failure of a data source.
+                LogHelpers.LogException(_log, _compositeDescription + " failed to create a data source", e);
+                ParkEntryUnderLock(entry, LogValues.ExceptionSummary(e).ToString());
+                ScheduleDelayedStartUnderLock();
+                return;
+            }
+
+            _currentDataSource = dataSource;
+            entry.Description = dataSource?.ToString();
 
             // The action applier is created only once the data source exists. If the factory throws, no
             // applier is left behind to act on whichever data source becomes current later. The data source
@@ -280,6 +347,181 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 var applier = entry.ActionApplierFactory(this);
                 observers.Add(applier);
                 _currentApplier = applier as IRetirable;
+            }
+        }
+
+        // Makes the idle entry current. This method must only be called while holding _lock.
+        private void GoIdleUnderLock()
+        {
+            // Log once each time the composite runs out of usable entries, and not again each time the idle
+            // entry wakes before any entry is usable.
+            if (_currentEntry != _idleEntry)
+            {
+                var wait = TimeUntilEarliestUnparkUnderLock() ?? TimeSpan.Zero;
+                _log.Warn("{0}: every data source is backing off; the next attempt is in {1} seconds.",
+                    _compositeDescription, (long)Math.Ceiling(wait.TotalSeconds));
+            }
+
+            _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
+            CreateDataSourceUnderLock(_idleEntry);
+        }
+
+        // Parks an entry. This method must only be called while holding _lock.
+        private void ParkEntryUnderLock(CompositeEntry entry, string reason)
+        {
+            entry.ParkCount++;
+            var delay = _parkPolicy.ParkDelay(entry.ParkCount);
+            entry.UnparkTime = _parkPolicy.Now + delay;
+            _log.Warn("{0}: {1} is backing off for {2} seconds after an unexpected error ({3}); it will be retried.",
+                _compositeDescription, entry.Description ?? "a data source that failed to be created",
+                (long)Math.Ceiling(delay.TotalSeconds), reason);
+        }
+
+        // Returns whether an entry is not parked. An entry whose park delay has passed stops being parked here,
+        // when that is first observed. This method must only be called while holding _lock.
+        private bool IsEligibleUnderLock(CompositeEntry entry)
+        {
+            if (entry.UnparkTime is null)
+            {
+                return true;
+            }
+            if (_parkPolicy.Now < entry.UnparkTime.Value)
+            {
+                return false;
+            }
+
+            entry.UnparkTime = null;
+            _log.Info("{0}: {1} is eligible to run again.", _compositeDescription, entry.Description);
+            return true;
+        }
+
+        // This method must only be called while holding _lock.
+        private bool AnyParkedUnderLock()
+        {
+            for (var i = 0; i < _sourcesList.Length; i++)
+            {
+                if (!IsEligibleUnderLock(_sourcesList[i]))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // This method must only be called while holding _lock.
+        private TimeSpan? TimeUntilEarliestUnparkUnderLock()
+        {
+            var now = _parkPolicy.Now;
+            TimeSpan? earliest = null;
+            for (var i = 0; i < _sourcesList.Length; i++)
+            {
+                var unparkTime = _sourcesList[i].UnparkTime;
+                if (unparkTime.HasValue && (earliest is null || unparkTime.Value < earliest.Value))
+                {
+                    earliest = unparkTime;
+                }
+            }
+            if (earliest is null)
+            {
+                return null;
+            }
+            var wait = earliest.Value - now;
+            return wait < TimeSpan.Zero ? TimeSpan.Zero : wait;
+        }
+
+        // Starts the next entry after the failover delay. This method must only be called while holding _lock.
+        private void ScheduleDelayedStartUnderLock()
+        {
+            CancelDelayedStartUnderLock();
+            var canceller = new CancellationTokenSource();
+            _pendingDelayedStart = canceller;
+            _ = Task.Delay(_parkPolicy.NextFailoverDelay(), canceller.Token).ContinueWith(delayTask =>
+            {
+                if (!delayTask.IsCanceled)
+                {
+                    EnqueueAction(() => RunDelayedStart(canceller));
+                }
+            }, TaskScheduler.Default);
+        }
+
+        // This method must only be called while holding _lock.
+        private void CancelDelayedStartUnderLock()
+        {
+            var canceller = _pendingDelayedStart;
+            if (canceller is null)
+            {
+                return;
+            }
+            _pendingDelayedStart = null;
+            canceller.Cancel();
+            canceller.Dispose();
+        }
+
+        private void RunDelayedStart(CancellationTokenSource canceller)
+        {
+            lock (_lock)
+            {
+                // The start was cancelled or replaced, or something else became current in the meantime.
+                if (_pendingDelayedStart != canceller || _currentDataSource != null)
+                {
+                    return;
+                }
+                _pendingDelayedStart = null;
+            }
+            canceller.Dispose();
+            RunStartCurrent(new TaskCompletionSource<bool>());
+        }
+
+        // Finds the next source if there is no current source, and starts the current source. This runs as a
+        // queued action.
+        private void RunStartCurrent(TaskCompletionSource<bool> tcs)
+        {
+            try
+            {
+                IDataSource dataSourceToStart;
+                bool disposed;
+                lock (_lock)
+                {
+                    TryFindNextUnderLock();
+                    dataSourceToStart = _currentDataSource;
+                    disposed = _disposed;
+                }
+
+                if (disposed)
+                {
+                    // Disposed while getting the data source.
+                    tcs.SetResult(false);
+                    return;
+                }
+
+                if (dataSourceToStart is null)
+                {
+                    // No sources available.
+                    tcs.SetResult(false);
+                    return;
+                }
+
+                // Start the source asynchronously and complete the task when it finishes.
+                // We do this outside the lock to avoid blocking the queue.
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        _log.Debug("{0} started {1}.", _compositeDescription, dataSourceToStart.ToString());
+                        var result = await dataSourceToStart.Start().ConfigureAwait(false);
+                        tcs.TrySetResult(result);
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.TrySetException(ex);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                // If an exception occurs while finding or setting up the data source,
+                // ensure the task is completed so callers don't wait indefinitely.
+                tcs.TrySetException(ex);
             }
         }
 
@@ -293,58 +535,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
 
             var tcs = new TaskCompletionSource<bool>();
-            
-            EnqueueAction(() =>
-            {
-                try
-                {
-                    IDataSource dataSourceToStart;
-                    bool disposed;
-                    lock (_lock)
-                    {
-                        TryFindNextUnderLock();
-                        dataSourceToStart = _currentDataSource;
-                        disposed = _disposed;
-                    }
-
-                    if (disposed)
-                    {
-                        // Disposed while getting the data source.
-                        tcs.SetResult(false);
-                        return;
-                    }
-
-                    if (dataSourceToStart is null)
-                    {
-                        // No sources available.
-                        tcs.SetResult(false);
-                        return;
-                    }
-
-                    // Start the source asynchronously and complete the task when it finishes.
-                    // We do this outside the lock to avoid blocking the queue.
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            _log.Debug("{0} started {1}.", _compositeDescription, dataSourceToStart.ToString());
-                            var result = await dataSourceToStart.Start().ConfigureAwait(false);
-                            tcs.TrySetResult(result);
-                        }
-                        catch (Exception ex)
-                        {
-                            tcs.TrySetException(ex);
-                        }
-                    });
-                }
-                catch (Exception ex)
-                {
-                    // If an exception occurs while finding or setting up the data source,
-                    // ensure the task is completed so callers don't wait indefinitely.
-                    tcs.TrySetException(ex);
-                }
-            });
-
+            EnqueueAction(() => RunStartCurrent(tcs));
             return tcs.Task;
         }
 
@@ -401,6 +592,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
 
+                    // An explicit move replaces a pending delayed start.
+                    CancelDelayedStartUnderLock();
                     TryFindNextUnderLock();
 
                     String currentDescription = _currentDataSource?.ToString();
@@ -432,6 +625,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     // spoof interrupted (if the underlying source reported interrupted, sanitizer will not report it again)
                     _sanitizedUpdateSink.UpdateStatus(DataSourceState.Interrupted, null);
 
+                    // An explicit move replaces a pending delayed start.
+                    CancelDelayedStartUnderLock();
                     _sourcesList.Reset();
                     TryFindNextUnderLock();
 
@@ -447,7 +642,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         {
             lock (_lock)
             {
-                if (_currentEntry == default)
+                if (_currentEntry is null)
                 {
                     return false; // No current entry means we're not at first
                 }
@@ -463,8 +658,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     return false;
                 }
-                var currentIsListed = _currentEntry != default && _sourcesList.IndexOf(_currentEntry) >= 0;
-                return _sourcesList.Length > (currentIsListed ? 1 : 0);
+                for (var i = 0; i < _sourcesList.Length; i++)
+                {
+                    var entry = _sourcesList[i];
+                    if (entry != _currentEntry && (_parkPolicy is null || IsEligibleUnderLock(entry)))
+                    {
+                        return true;
+                    }
+                }
+                return false;
             }
         }
 
@@ -479,18 +681,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             {
                 lock (_lock)
                 {
-                    // If we've never had a current entry, there's nothing to blacklist.
-                    if (_currentEntry == default)
+                    // If we've never had a current entry, there's nothing to blacklist. The idle entry is not
+                    // in the list, so it cannot be blocked either.
+                    if (_currentEntry is null || _currentEntry == _idleEntry)
                     {
                         return;
                     }
 
                     String currentDescription = _currentDataSource?.ToString();
 
-                    // remove the factory tuple for our current entry
+                    // remove the entry for our current source
                     // note: blacklisting does not tear down the current data source, it just prevents it from being used again
                     _sourcesList.Remove(_currentEntry);
-                    _currentEntry = default;
+                    _currentEntry = null;
 
                     _log.Debug("{0} has blocked factory used to create {1} from being used again.", _compositeDescription, currentDescription);
                 }
@@ -519,14 +722,104 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     // BlockCurrent doesn't accidentally remove a remaining entry. The current
                     // data source is left running -- callers are expected to follow BlockAll
                     // with DisposeCurrent / GoToNext when they want it torn down.
-                    if (_currentEntry != default && kindMatches(_currentEntry.Kind))
+                    if (_currentEntry != null && _currentEntry != _idleEntry && kindMatches(_currentEntry.Kind))
                     {
-                        _currentEntry = default;
+                        _currentEntry = null;
                     }
 
                     _log.Debug("{0} blocked {1} entries by kind predicate.", _compositeDescription, removed);
                 }
             });
+        }
+
+        public void ParkCurrent(DataSourceStatus.ErrorInfo? error)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            EnqueueAction(() =>
+            {
+                lock (_lock)
+                {
+                    // Only an entry in the list can be parked, so not the idle entry or a blocked one.
+                    if (_parkPolicy is null || _currentEntry is null || _sourcesList.IndexOf(_currentEntry) < 0)
+                    {
+                        return;
+                    }
+                    ParkEntryUnderLock(_currentEntry, error?.ToString() ?? "no error information");
+                }
+            });
+        }
+
+        public void ResetCurrentParkCount()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            EnqueueAction(() =>
+            {
+                lock (_lock)
+                {
+                    if (_currentEntry != null && _sourcesList.IndexOf(_currentEntry) >= 0)
+                    {
+                        _currentEntry.ParkCount = 0;
+                    }
+                }
+            });
+        }
+
+        public void StartNextAfterFailoverDelay()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            EnqueueAction(() =>
+            {
+                lock (_lock)
+                {
+                    if (_parkPolicy is null || _disposed)
+                    {
+                        return;
+                    }
+                    ScheduleDelayedStartUnderLock();
+                }
+            });
+        }
+
+        public bool HasMorePreferredEligible()
+        {
+            lock (_lock)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                // Every entry in the list is more preferred than a current entry that is not in it.
+                var currentIndex = _currentEntry is null ? -1 : _sourcesList.IndexOf(_currentEntry);
+                var end = currentIndex < 0 ? _sourcesList.Length : currentIndex;
+                for (var i = 0; i < end; i++)
+                {
+                    if (_parkPolicy is null || IsEligibleUnderLock(_sourcesList[i]))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        public TimeSpan? TimeUntilEarliestUnpark()
+        {
+            lock (_lock)
+            {
+                return _parkPolicy is null ? (TimeSpan?)null : TimeUntilEarliestUnparkUnderLock();
+            }
         }
 
         private void logTransition(String previousDescription, String currentDescription) {

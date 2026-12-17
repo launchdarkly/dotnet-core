@@ -47,6 +47,16 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             return new ActionApplierGroup(actionable, logger, memberFactories.ToArray());
         }
 
+        /// <summary>
+        /// Creates the idle entry of a composite that parks its entries: a data source that does nothing, and
+        /// an action applier that waits for the first parked entry to become usable again.
+        /// </summary>
+        internal static (SourceFactory Factory, ActionApplierFactory ActionApplierFactory) CreateIdleEntry(
+            Logger logger) =>
+            (sink => new IdlePlaceholder(),
+                actionable => new ActionApplierGroup(actionable, logger,
+                    group => new ActionApplierWaitForUnpark(group)));
+
         // Disposes the current source and starts the next one.
         private static void FallBackToNext(ICompositeSourceActionable actionable, bool blockCurrent)
         {
@@ -190,6 +200,36 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     "Current data source has been interrupted for more than {0} minutes, falling back to next source.",
                     _timeout.TotalMinutes);
                 Group.TryMove(actionable => FallBackToNext(actionable, false));
+            }
+        }
+
+        /// <summary>
+        /// The member of the idle entry's group. It waits until the first parked entry may be used again, and
+        /// then starts the most preferred entry that is not parked.
+        /// </summary>
+        /// <remarks>
+        /// If the wait ends a little before any entry is usable, the composite makes the idle entry current
+        /// again, and a new member waits again. A minimum wait keeps that from turning into a busy loop.
+        /// </remarks>
+        internal sealed class ActionApplierWaitForUnpark : ActionApplierGroupMember
+        {
+            internal static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(10);
+
+            public ActionApplierWaitForUnpark(ActionApplierGroup group) : base(group)
+            {
+                var wait = group.Actionable.TimeUntilEarliestUnpark() ?? TimeSpan.Zero;
+                var timer = group.CreateTimer(wait > MinimumWait ? wait : MinimumWait, OnWaitOver);
+                timer.Arm();
+            }
+
+            private void OnWaitOver()
+            {
+                Group.TryMove(actionable =>
+                {
+                    actionable.DisposeCurrent();
+                    actionable.GoToFirst();
+                    actionable.StartCurrent();
+                });
             }
         }
 

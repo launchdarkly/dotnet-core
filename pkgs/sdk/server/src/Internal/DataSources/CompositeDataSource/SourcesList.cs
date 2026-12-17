@@ -54,6 +54,44 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         /// <summary>
+        /// Returns the first element from the current head onward that matches the predicate, and moves the
+        /// head to just after it. A circular list wraps around to the start, so every element is considered
+        /// once. If no element matches, returns <c>default(T)</c> and leaves the head where it was.
+        /// </summary>
+        /// <param name="eligible">the predicate an element must match to be returned</param>
+        /// <returns>the first matching element, or <c>default(T)</c> if none</returns>
+        public T Next(Predicate<T> eligible)
+        {
+            var count = _list.Count;
+            for (var i = 0; i < count; i++)
+            {
+                var index = _pos + i;
+                if (index >= count)
+                {
+                    if (!_circular)
+                    {
+                        break;
+                    }
+                    index -= count;
+                }
+
+                var candidate = _list[index];
+                if (eligible(candidate))
+                {
+                    _pos = _circular ? (index + 1) % count : index + 1;
+                    return candidate;
+                }
+            }
+
+            return default(T);
+        }
+
+        /// <summary>
+        /// Gets the element at the given position, 0-indexed.
+        /// </summary>
+        public T this[int index] => _list[index];
+
+        /// <summary>
         /// Replaces all elements with the provided list and resets the position to the start.
         /// </summary>
         /// <param name="input">the new list contents</param>

@@ -1814,6 +1814,22 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 }
             }
 
+            public void ParkCurrent(DataSourceStatus.ErrorInfo? error) => Record(nameof(ParkCurrent));
+
+            public void ResetCurrentParkCount() => Record(nameof(ResetCurrentParkCount));
+
+            public void StartNextAfterFailoverDelay() => Record(nameof(StartNextAfterFailoverDelay));
+
+            public bool HasMorePreferredEligible()
+            {
+                lock (_lock)
+                {
+                    return !_isAtFirst;
+                }
+            }
+
+            public TimeSpan? TimeUntilEarliestUnpark() => null;
+
             public void Reset()
             {
                 lock (_lock)

@@ -34,7 +34,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public void GroupOffersAResetToEveryMemberBeforeTheStatusItCameWith()
+        public void GroupOffersEachMemberAResetJustBeforeTheStatusItCameWith()
         {
             var seen = new List<string>();
             var group = new FDv2DataSource.ActionApplierGroup(new RecordingActionable(), TestLogger,
@@ -43,7 +43,20 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             group.UpdateStatus(DataSourceState.Interrupted, null, new StatusDetails { ResetThresholdMet = true });
 
-            Assert.Equal(new List<string> { "first reset", "second reset", "first", "second" }, seen);
+            Assert.Equal(new List<string> { "first reset", "first", "second reset", "second" }, seen);
+        }
+
+        [Fact]
+        public void MemberThatMovesTheCompositeStopsLaterMembersFromSeeingTheReset()
+        {
+            var seen = new List<string>();
+            var group = new FDv2DataSource.ActionApplierGroup(new RecordingActionable(), TestLogger,
+                g => new RecordingMember(g, "first", seen, moves: true),
+                g => new RecordingMember(g, "second", seen, moves: false));
+
+            group.UpdateStatus(DataSourceState.Interrupted, null, new StatusDetails { ResetThresholdMet = true });
+
+            Assert.Equal(new List<string> { "first reset", "first" }, seen);
         }
 
         [Fact]

@@ -82,25 +82,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             {
                 lock (_lock)
                 {
-                    // A reset reported with a status is applied before anything the same status leads to, such
-                    // as a failure that it also reports.
-                    if (details.ResetThresholdMet)
-                    {
-                        foreach (var member in _members)
-                        {
-                            if (_disposed)
-                            {
-                                return;
-                            }
-                            member.OnResetThresholdMet();
-                        }
-                    }
-
                     foreach (var member in _members)
                     {
                         if (_disposed)
                         {
                             return;
+                        }
+                        if (details.ResetThresholdMet)
+                        {
+                            member.OnResetThresholdMet();
+                            if (_disposed)
+                            {
+                                return;
+                            }
                         }
                         member.OnStatus(newState, newError);
                     }
@@ -191,7 +185,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             /// <summary>
             /// Called when the data source reports that it has operated healthily for long enough that a
-            /// failure from now on should be treated as the first one. It is called before
+            /// failure from now on should be treated as the first one. It is called just before
             /// <see cref="OnStatus"/> for the status the data source reported it with.
             /// </summary>
             internal virtual void OnResetThresholdMet()

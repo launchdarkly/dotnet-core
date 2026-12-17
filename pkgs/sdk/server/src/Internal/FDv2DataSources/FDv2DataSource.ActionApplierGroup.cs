@@ -80,6 +80,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
                 StatusDetails details = default)
             {
+                // A simulated status says nothing about the data source, which goes on working.
+                if (details.Simulated)
+                {
+                    return;
+                }
+
                 lock (_lock)
                 {
                     foreach (var member in _members)

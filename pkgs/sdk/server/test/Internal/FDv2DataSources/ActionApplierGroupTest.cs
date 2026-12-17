@@ -60,6 +60,23 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
+        public void GroupDoesNotActOnASimulatedStatus()
+        {
+            var actionable = new RecordingActionable();
+            var group = FDv2DataSource.CreateSynchronizerApplierGroup(actionable, TestLogger,
+                TimeSpan.FromHours(1), TimeSpan.FromHours(1));
+
+            group.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false),
+                new StatusDetails { Simulated = true });
+            Assert.Empty(actionable.Calls);
+
+            // The same status from the data source itself parks it.
+            group.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
+            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "GoToNext", "StartCurrent" },
+                actionable.Calls);
+        }
+
+        [Fact]
         public void ReportedResetThresholdResetsTheParkCount()
         {
             var actionable = new RecordingActionable();

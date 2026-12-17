@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Concurrent;
+using System.Linq;
 using System.Threading;
 using LaunchDarkly.Sdk.Server.Integrations;
 using LaunchDarkly.Sdk.Server.Interfaces;
@@ -41,15 +43,27 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
                 Assert.True(client.BoolVariation("flag", User, false));
 
                 // The application sees the simulated status. The data system reports a synchronizer that is
-                // off as interrupted.
+                // off as interrupted. The statuses are collected as they change, and not read afterwards: the
+                // test data source reports that it is valid as the last step of starting, and that can
+                // arrive after the client is ready.
+                var statuses = new ConcurrentQueue<DataSourceStatus>();
+                client.DataSourceStatusProvider.StatusChanged += (sender, status) => statuses.Enqueue(status);
                 testData.UpdateStatus(state, error);
-                var status = client.DataSourceStatusProvider.Status;
-                Assert.Equal(DataSourceState.Interrupted, status.State);
-                Assert.Equal(error?.StatusCode, status.LastError?.StatusCode);
+
+                bool SimulatedStatusSeen() => statuses.Any(status =>
+                    status.State == DataSourceState.Interrupted &&
+                    status.LastError?.StatusCode == error?.StatusCode);
+
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!SimulatedStatusSeen() && DateTime.UtcNow < deadline)
+                {
+                    Thread.Sleep(20);
+                }
+                Assert.True(SimulatedStatusSeen(), "the application did not see the simulated status");
 
                 testData.Update(testData.Flag("flag").BooleanFlag().VariationForAll(false));
 
-                var deadline = DateTime.UtcNow.AddSeconds(5);
+                deadline = DateTime.UtcNow.AddSeconds(5);
                 while (client.BoolVariation("flag", User, true) && DateTime.UtcNow < deadline)
                 {
                     Thread.Sleep(20);

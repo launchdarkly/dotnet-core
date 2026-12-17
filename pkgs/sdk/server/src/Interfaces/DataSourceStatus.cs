@@ -228,9 +228,11 @@ namespace LaunchDarkly.Sdk.Server.Interfaces
         /// Indicates that the data source has been permanently shut down.
         /// </summary>
         /// <remarks>
-        /// This is usually because the SDK client was explicitly shut down. The SDK's own data sources do not
-        /// stop because of an HTTP or network error, including one that is unlikely to clear on its own, such
-        /// as an invalid SDK key. They keep retrying, on a slower schedule for such errors.
+        /// This is usually because the SDK client was explicitly shut down. The SDK's own streaming and
+        /// polling data sources do not stop because of an HTTP or network error, including one that is
+        /// unlikely to clear on its own, such as an invalid SDK key. They keep retrying, on a slower schedule
+        /// for such errors. A data system that is configured with initializers and no synchronizers stops
+        /// once every initializer has finished or failed.
         /// </remarks>
         Off
     }

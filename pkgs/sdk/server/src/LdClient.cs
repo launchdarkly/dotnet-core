@@ -101,9 +101,11 @@ namespace LaunchDarkly.Sdk.Server
         /// indicating that the SDK will still continue trying to connect in the background. </description></item>
         /// <item><description> Its data source has stopped permanently. In this case,
         /// <see cref="Initialized"/> will be false, and the <see cref="DataSourceStatusProvider"/> will
-        /// return a state of <see cref="DataSourceState.Off"/>. The SDK's own data sources do not stop because
-        /// of an HTTP or network error, including an invalid SDK key: they keep retrying, so in that case the
-        /// constructor returns when the start wait time has passed. </description></item>
+        /// return a state of <see cref="DataSourceState.Off"/>. The SDK's own streaming and polling data
+        /// sources do not stop because of an HTTP or network error, including an invalid SDK key: they keep
+        /// retrying, so in that case the constructor returns when the start wait time has passed. A data
+        /// system that is configured with initializers and no synchronizers is different: it stops once
+        /// every initializer has finished or failed. </description></item>
         /// </list>
         /// <para>
         /// If you have specified <see cref="ConfigurationBuilder.Offline"/> mode or

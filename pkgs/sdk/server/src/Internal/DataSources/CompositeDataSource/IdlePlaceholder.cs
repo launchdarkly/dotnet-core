@@ -20,8 +20,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         public override string ToString() => "IdlePlaceholder";
 
-        // While the placeholder is current, no data source is providing data. The task is already complete,
-        // so that starting the placeholder leaves nothing pending behind.
+        // While the placeholder is current, no data source is providing data. Reporting that is also what
+        // tells the idle entry's action applier that the placeholder has been started. The task is already
+        // complete, so that starting the placeholder leaves nothing pending behind.
         public Task<bool> Start()
         {
             _updates.UpdateStatus(DataSourceState.Interrupted, null);

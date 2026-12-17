@@ -121,6 +121,28 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
+        public async Task IdleWaitStartsWhenTheIdleDataSourceIsStarted()
+        {
+            var actionable = new RecordingActionable();
+            var idleEntry = FDv2DataSource.CreateIdleEntryFactory(TestLogger)(TimeSpan.FromMilliseconds(50), false);
+            var applier = idleEntry.ActionApplierFactory(actionable);
+
+            // The idle entry is current, but its data source has not been started, so the wait has not begun.
+            await Task.Delay(TimeSpan.FromMilliseconds(300));
+            Assert.Empty(actionable.Calls);
+
+            // The idle data source reports that it is interrupted when it is started.
+            applier.UpdateStatus(DataSourceState.Interrupted, null, default);
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (actionable.Calls.Count < 3 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" }, actionable.Calls);
+        }
+
+        [Fact]
         public async Task DisposingTheCompositeDisposesTheApplierGroup()
         {
             RecordingActionable recorder = null;

@@ -382,15 +382,25 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// move on to its next entry.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// The composite's list decides what the wait is for and what comes after it. One wait is the delay
         /// between a park and the next start. The other lasts until the first parked entry may be used again,
         /// while every entry is parked. If that wait ends a little before any entry is usable, the list hands
         /// out another idle entry, and a new member waits again. A minimum wait keeps that from turning into
         /// a busy loop.
+        /// </para>
+        /// <para>
+        /// The wait starts when the idle entry's data source is started, which that data source reports as
+        /// interrupted. It does not start when the entry is made current. A move is several calls to the
+        /// composite, and the last of them starts the new entry. If the wait could end before that call
+        /// arrived, the call would start whichever entry came after the idle one a second time.
+        /// </para>
         /// </remarks>
         internal sealed class ActionApplierIdleWait : ActionApplierGroupMember
         {
             internal static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(10);
+
+            private readonly TimedCondition _timer;
 
             public ActionApplierIdleWait(ActionApplierGroup group, TimeSpan wait, bool everyEntryIsParked)
                 : base(group)
@@ -401,8 +411,16 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         group.Actionable, (long)Math.Ceiling(wait.TotalSeconds));
                 }
 
-                var timer = group.CreateTimer(WaitFor(wait), OnWaitOver);
-                timer.Arm();
+                _timer = group.CreateTimer(WaitFor(wait), OnWaitOver);
+            }
+
+            internal override void OnStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            {
+                // Arming an armed timer keeps its deadline.
+                if (newState == DataSourceState.Interrupted)
+                {
+                    _timer.Arm();
+                }
             }
 
             // The length of the timer for a wait. A timer counts whole milliseconds and drops the rest, so the

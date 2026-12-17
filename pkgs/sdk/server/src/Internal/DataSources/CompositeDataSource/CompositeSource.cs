@@ -331,13 +331,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 // There is no action applier yet to act on the failure, so the composite parks the entry
                 // itself and moves on, as it would after an unexpected failure of a data source.
                 LogHelpers.LogException(_log, _compositeDescription + " failed to create a data source", e);
-                ParkEntryUnderLock(entry, LogValues.ExceptionSummary(e).ToString());
+                ParkEntryUnderLock(entry, "a data source that failed to be created",
+                    LogValues.ExceptionSummary(e).ToString());
                 ScheduleDelayedStartUnderLock();
                 return;
             }
 
             _currentDataSource = dataSource;
-            entry.Description = dataSource?.ToString();
 
             // The action applier is created only once the data source exists. If the factory throws, no
             // applier is left behind to act on whichever data source becomes current later. The data source
@@ -366,15 +366,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             CreateDataSourceUnderLock(_idleEntry);
         }
 
-        // Parks an entry. This method must only be called while holding _lock.
-        private void ParkEntryUnderLock(CompositeEntry entry, string reason)
+        // Parks an entry. The description names its data source in the log. This method must only be called
+        // while holding _lock.
+        private void ParkEntryUnderLock(CompositeEntry entry, string description, string reason)
         {
             entry.ParkCount++;
             var delay = _parkPolicy.ParkDelay(entry.ParkCount);
             entry.UnparkTime = _parkPolicy.Now + delay;
             _log.Warn("{0}: {1} is backing off for {2} seconds after an unexpected error ({3}); it will be retried.",
-                _compositeDescription, entry.Description ?? "a data source that failed to be created",
-                (long)Math.Ceiling(delay.TotalSeconds), reason);
+                _compositeDescription, description, (long)Math.Ceiling(delay.TotalSeconds), reason);
         }
 
         // Returns whether an entry is not parked. An entry whose park delay has passed stops being parked here,
@@ -391,7 +391,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
 
             entry.UnparkTime = null;
-            _log.Info("{0}: {1} is eligible to run again.", _compositeDescription, entry.Description);
             return true;
         }
 
@@ -745,7 +744,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     {
                         return;
                     }
-                    ParkEntryUnderLock(_currentEntry, error?.ToString() ?? "no error information");
+                    ParkEntryUnderLock(_currentEntry, _currentDataSource?.ToString() ?? "a data source",
+                        error?.ToString() ?? "no error information");
                 }
             });
         }

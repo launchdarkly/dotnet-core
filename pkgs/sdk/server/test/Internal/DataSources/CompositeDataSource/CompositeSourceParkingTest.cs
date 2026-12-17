@@ -112,7 +112,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Assert.True(times[1] - times[0] >= parkDelay - TimeSpan.FromMilliseconds(20),
                 "the entry was started again before its park ended");
             AssertLogMessageRegex(true, LogLevel.Warn, ".*every data source is backing off.*");
-            AssertLogMessageRegex(true, LogLevel.Info, ".*is eligible to run again.*");
 
             composite.Dispose();
         }

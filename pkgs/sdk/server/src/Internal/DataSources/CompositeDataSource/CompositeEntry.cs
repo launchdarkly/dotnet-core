@@ -37,10 +37,5 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// entry is not parked.
         /// </summary>
         internal TimeSpan? UnparkTime { get; set; }
-
-        /// <summary>
-        /// A description of the last data source created from the entry, for logging.
-        /// </summary>
-        internal string Description { get; set; }
     }
 }

@@ -1502,7 +1502,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             await Task.Delay(TimeSpan.FromMilliseconds(300));
 
             // The source is parked, and the startup fallback does not move the composite again.
-            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "StartNextAfterFailoverDelay" },
+            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "GoToNext", "StartCurrent" },
                 mockActionable.CallSequence);
         }
 
@@ -1565,7 +1565,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(503, true));
             applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
 
-            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "StartNextAfterFailoverDelay" },
+            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "GoToNext", "StartCurrent" },
                 mockActionable.CallSequence);
         }
 
@@ -1581,7 +1581,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             applier.UpdateStatus(DataSourceState.Interrupted, DataSourceStatus.ErrorInfo.FromHttpError(status, true));
 
-            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "StartNextAfterFailoverDelay" },
+            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "GoToNext", "StartCurrent" },
                 mockActionable.CallSequence);
         }
 
@@ -2017,8 +2017,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             public void ParkCurrent(DataSourceStatus.ErrorInfo? error) => Record(nameof(ParkCurrent));
 
             public void ResetCurrentParkCount() => Record(nameof(ResetCurrentParkCount));
-
-            public void StartNextAfterFailoverDelay() => Record(nameof(StartNextAfterFailoverDelay));
 
             private bool? _hasMorePreferredEligible;
 

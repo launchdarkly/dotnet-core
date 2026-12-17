@@ -299,12 +299,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _inner?.ResetCurrentParkCount();
             }
 
-            public void StartNextAfterFailoverDelay()
-            {
-                Record(nameof(StartNextAfterFailoverDelay));
-                _inner?.StartNextAfterFailoverDelay();
-            }
-
             public bool HasMorePreferredEligible() => _inner?.HasMorePreferredEligible() ?? HasMorePreferredEligibleResult;
 
             public TimeSpan? TimeUntilEarliestUnpark() => _inner?.TimeUntilEarliestUnpark();

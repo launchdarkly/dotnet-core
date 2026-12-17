@@ -6,7 +6,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 {
     /// <summary>
     /// The data source of a composite's idle entry. It provides no data. It exists so that the composite has
-    /// a current data source, and an action applier to wait with, while every entry in its list is parked.
+    /// a current data source, and an action applier to wait with, after a park and while every entry in its
+    /// list is parked.
     /// </summary>
     internal sealed class IdlePlaceholder : IDataSource
     {

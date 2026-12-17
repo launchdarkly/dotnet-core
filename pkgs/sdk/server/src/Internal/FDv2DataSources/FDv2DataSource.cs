@@ -56,7 +56,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         {
             var sublogger = logger.SubLogger(LogNames.FDv2DataSourceSubLog);
             timings = timings ?? new Timings();
-            var idleEntry = CreateIdleEntry(sublogger);
+            var idleEntryFactory = CreateIdleEntryFactory(sublogger);
 
             // The flow-control appliers (fast-fallback, blacklist, and the synchronizer appliers)
             // each watch for the FDv1 directive on their inputs and bail when it is set, so the
@@ -140,7 +140,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         }
 
                         return new CompositeSource("Synchronizers", sink, synchronizersFactoryTuples, sublogger,
-                            parkPolicy: timings.ParkPolicy, idleEntry: idleEntry);
+                            parkPolicy: timings.ParkPolicy, idleEntryFactory: idleEntryFactory);
                     },
                     (actionable) => new CompositeObserver(dataAppliedObserver, synchronizationObserver,
                         fdv1FallbackApplierFactory(actionable)),
@@ -167,7 +167,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         }
 
                         return new CompositeSource("FDv1FallbackSynchronizers", sink, fdv1SynchronizersFactoryTuples,
-                            sublogger, parkPolicy: timings.ParkPolicy, idleEntry: idleEntry);
+                            sublogger, parkPolicy: timings.ParkPolicy, idleEntryFactory: idleEntryFactory);
                     },
                     (applier) => fallbackSynchronizationObserver,
                     CompositeEntryKind.FDv1Fallback

@@ -61,14 +61,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         /// <summary>
-        /// Creates the idle entry of a composite that parks its entries: a data source that does nothing, and
-        /// an action applier that waits for the first parked entry to become usable again.
+        /// Creates the factory for the idle entries of a composite that parks its entries. An idle entry is a
+        /// data source that provides no data, and an action applier that waits and then has the composite
+        /// move on.
         /// </summary>
-        internal static (SourceFactory Factory, ActionApplierFactory ActionApplierFactory) CreateIdleEntry(
-            Logger logger) =>
-            (sink => new IdlePlaceholder(sink),
-                actionable => new ActionApplierGroup(actionable, logger,
-                    group => new ActionApplierWaitForUnpark(group)));
+        internal static IdleEntryFactory CreateIdleEntryFactory(Logger logger) =>
+            (wait, everyEntryIsParked) =>
+                (sink => new IdlePlaceholder(sink),
+                    actionable => new ActionApplierGroup(actionable, logger,
+                        group => new ActionApplierIdleWait(group, wait, everyEntryIsParked)));
 
         // Disposes the current source and starts the next one.
         private static void FallBackToNext(ICompositeSourceActionable actionable)
@@ -88,7 +89,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         {
             if (timeUntilEarliestUnpark.HasValue)
             {
-                timer.Arm(ActionApplierWaitForUnpark.WaitFor(timeUntilEarliestUnpark.Value));
+                timer.Arm(ActionApplierIdleWait.WaitFor(timeUntilEarliestUnpark.Value));
             }
         }
 
@@ -115,13 +116,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         /// <summary>
-        /// Parks the source when it fails in a way that retrying will not fix, and has the composite start the
-        /// next source after a short delay.
+        /// Parks the source when it fails in a way that retrying will not fix, and has the composite move on.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// That is the case when the source is off, since a source that is off has stopped itself, and when it
         /// reports an HTTP error that is not expected to clear on its own, such as a 401. It comes before the
         /// fallback members, so that such a failure parks the source instead of starting a fallback timer.
+        /// </para>
+        /// <para>
+        /// After a park, the next entry of the composite is an idle one, which waits out a short delay before
+        /// the composite starts a source that is not parked.
+        /// </para>
         /// </remarks>
         internal sealed class ActionApplierPark : ActionApplierGroupMember
         {
@@ -136,8 +142,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     Group.TryMove(actionable =>
                     {
                         actionable.ParkCurrent(newError);
-                        actionable.DisposeCurrent();
-                        actionable.StartNextAfterFailoverDelay();
+                        FallBackToNext(actionable);
                     });
                 }
             }
@@ -373,27 +378,30 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         /// <summary>
-        /// The member of the idle entry's group. It waits until the first parked entry may be used again, and
-        /// then starts the most preferred entry that is not parked.
+        /// The member of an idle entry's group. It waits for the time it is given, and then has the composite
+        /// move on to its next entry.
         /// </summary>
         /// <remarks>
-        /// If the wait ends a little before any entry is usable, the composite makes the idle entry current
-        /// again, and a new member waits again. A minimum wait keeps that from turning into a busy loop.
+        /// The composite's list decides what the wait is for and what comes after it. One wait is the delay
+        /// between a park and the next start. The other lasts until the first parked entry may be used again,
+        /// while every entry is parked. If that wait ends a little before any entry is usable, the list hands
+        /// out another idle entry, and a new member waits again. A minimum wait keeps that from turning into
+        /// a busy loop.
         /// </remarks>
-        internal sealed class ActionApplierWaitForUnpark : ActionApplierGroupMember
+        internal sealed class ActionApplierIdleWait : ActionApplierGroupMember
         {
             internal static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(10);
 
-            public ActionApplierWaitForUnpark(ActionApplierGroup group) : base(group)
+            public ActionApplierIdleWait(ActionApplierGroup group, TimeSpan wait, bool everyEntryIsParked)
+                : base(group)
             {
-                var timeUntilEarliestUnpark = group.Actionable.TimeUntilEarliestUnpark();
-                if (timeUntilEarliestUnpark.HasValue)
+                if (everyEntryIsParked)
                 {
                     group.Logger.Warn("{0}: every data source is backing off; the next attempt is in {1} seconds.",
-                        group.Actionable, (long)Math.Ceiling(timeUntilEarliestUnpark.Value.TotalSeconds));
+                        group.Actionable, (long)Math.Ceiling(wait.TotalSeconds));
                 }
 
-                var timer = group.CreateTimer(WaitFor(timeUntilEarliestUnpark ?? TimeSpan.Zero), OnWaitOver);
+                var timer = group.CreateTimer(WaitFor(wait), OnWaitOver);
                 timer.Arm();
             }
 
@@ -408,12 +416,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             private void OnWaitOver()
             {
-                Group.TryMove(actionable =>
-                {
-                    actionable.DisposeCurrent();
-                    actionable.GoToFirst();
-                    actionable.StartCurrent();
-                });
+                Group.TryMove(FallBackToNext);
             }
         }
     }

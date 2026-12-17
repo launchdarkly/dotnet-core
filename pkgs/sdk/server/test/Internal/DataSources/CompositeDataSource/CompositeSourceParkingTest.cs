@@ -60,7 +60,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     (builds.Factory("a", DataSourceState.Off), ParkOnOff, CompositeEntryKind.FDv2),
                     (builds.Factory("b", DataSourceState.Valid), ParkOnOff, CompositeEntryKind.FDv2)
                 }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), failoverDelay),
-                idleEntry: FDv2DataSource.CreateIdleEntry(TestLogger));
+                idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
 
             _ = composite.Start();
             var b = await builds.WaitFor("b");
@@ -87,7 +87,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     (builds.Factory("a", DataSourceState.Off, DataSourceState.Valid), ParkOnOff, CompositeEntryKind.FDv2)
                 }, TestLogger, parkPolicy: MakePolicy(parkDelay, TimeSpan.FromMilliseconds(20)),
-                idleEntry: FDv2DataSource.CreateIdleEntry(TestLogger));
+                idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
 
             _ = composite.Start();
             await builds.WaitFor("a", count: 2);
@@ -117,7 +117,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     (builds.Factory("a", DataSourceState.Off), blockOnOff, CompositeEntryKind.FDv2)
                 }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(20)),
-                idleEntry: FDv2DataSource.CreateIdleEntry(TestLogger));
+                idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
 
             _ = composite.Start();
 
@@ -144,7 +144,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                         CompositeEntryKind.FDv2),
                     (builds.Factory("b", DataSourceState.Valid), ParkOnOff, CompositeEntryKind.FDv2)
                 }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(20)),
-                idleEntry: FDv2DataSource.CreateIdleEntry(TestLogger));
+                idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
 
             _ = composite.Start();
             await builds.WaitFor("b");
@@ -166,7 +166,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     (builds.Factory("a", DataSourceState.Off, DataSourceState.Valid), ParkOnOff, CompositeEntryKind.FDv2)
                 }, TestLogger, parkPolicy: MakePolicy(parkDelay, TimeSpan.FromMilliseconds(20)),
-                idleEntry: FDv2DataSource.CreateIdleEntry(TestLogger));
+                idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
 
             _ = composite.Start();
             await builds.WaitFor("a");
@@ -177,13 +177,36 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Assert.Single(builds.TimesOf("a"));
         }
 
+        [Fact]
+        public async Task DisposingTheCompositeDuringTheDelayAfterAParkStartsNothing()
+        {
+            var failoverDelay = TimeSpan.FromMilliseconds(300);
+            var builds = new BuildRecorder();
+            var composite = new CompositeSource("synchronizers", new CapturingDataSourceUpdatesWithHeaders(),
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (builds.Factory("a", DataSourceState.Off), ParkOnOff, CompositeEntryKind.FDv2),
+                    (builds.Factory("b", DataSourceState.Valid), ParkOnOff, CompositeEntryKind.FDv2)
+                }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), failoverDelay),
+                idleEntryFactory: FDv2DataSource.CreateIdleEntryFactory(TestLogger));
+
+            _ = composite.Start();
+            await builds.WaitFor("a");
+            await Task.Delay(TimeSpan.FromMilliseconds(100));
+            composite.Dispose();
+
+            await Task.Delay(failoverDelay + TimeSpan.FromMilliseconds(200));
+            Assert.Equal(new List<string> { "a" }, builds.Names);
+        }
+
         // Parks the current entry and moves on when its source reports Off.
         private static IDataSourceObserver ParkOnOff(ICompositeSourceActionable actionable) =>
             new StatusApplier(DataSourceState.Off, () =>
             {
                 actionable.ParkCurrent(null);
                 actionable.DisposeCurrent();
-                actionable.StartNextAfterFailoverDelay();
+                actionable.GoToNext();
+                actionable.StartCurrent();
             });
 
         private sealed class StatusApplier : IDataSourceObserver

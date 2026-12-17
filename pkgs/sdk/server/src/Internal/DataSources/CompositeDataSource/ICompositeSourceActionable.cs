@@ -63,6 +63,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// delay has passed. The delay grows with each park in a row. This does not tear down the current
         /// data source. A composite without a park policy ignores this.
         /// </summary>
+        /// <remarks>
+        /// Follow this with <see cref="DisposeCurrent"/>, <see cref="GoToNext"/> and
+        /// <see cref="StartCurrent"/>, as for any other move. After a park, the next entry is an idle one that
+        /// waits out a short, randomized delay before the composite moves on to an entry that is not parked.
+        /// </remarks>
         /// <param name="error">the error that caused the park, if any, for logging</param>
         void ParkCurrent(DataSourceStatus.ErrorInfo? error);
 
@@ -70,13 +75,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// Resets the park count of the current source's entry, so that its next park is the first in a row.
         /// </summary>
         void ResetCurrentParkCount();
-
-        /// <summary>
-        /// After a short, randomized delay, starts the next entry after the current one that is not parked.
-        /// If every entry is parked, the composite waits for the first one to become usable again. You must
-        /// call <see cref="DisposeCurrent"/> before this. A composite without a park policy ignores this.
-        /// </summary>
-        void StartNextAfterFailoverDelay();
 
         /// <summary>
         /// Returns whether an entry before the current one in the list is not parked.

@@ -11,8 +11,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
     /// <remarks>
     /// <para>
     /// A list that is given a <see cref="ParkPolicy"/> can park an entry: the entry stays in the list, but
-    /// <see cref="Next"/> skips it until its park delay has passed. While every entry is parked,
-    /// <see cref="Next"/> returns the idle entry, which is not in the list.
+    /// <see cref="Next"/> skips it until its park delay has passed.
+    /// </para>
+    /// <para>
+    /// Such a list also hands out idle entries, which are not in the list. An idle entry provides no data.
+    /// Its action applier waits and then has the composite ask for the next entry again. <see cref="Next"/>
+    /// returns one after each park, for the delay before the next start, and one while every entry is
+    /// parked, for the wait until the first of them may be used again.
     /// </para>
     /// <para>
     /// The list is not thread-safe. The composite that owns it guards it with its own lock.
@@ -27,8 +32,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         // How entries are parked, or null if they never are.
         private readonly ParkPolicy _parkPolicy;
 
-        // The entry that Next returns while every entry is parked. Null without a park policy.
-        private readonly CompositeEntry _idleEntry;
+        // Creates the idle entries that Next returns. Null without a park policy.
+        private readonly IdleEntryFactory _idleEntryFactory;
+
+        // True from when an entry is parked until Next has returned the idle entry for the delay that
+        // follows a park.
+        private bool _failoverDelayOwed;
 
         /// <summary>
         /// Creates a new <see cref="SourcesList"/>.
@@ -36,24 +45,21 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// <param name="circular">whether to loop off the end of the list back to the start</param>
         /// <param name="initialList">optional initial contents</param>
         /// <param name="parkPolicy">how to park entries, or null if entries are never parked</param>
-        /// <param name="idleEntry">the factories of the entry that <see cref="Next"/> returns while every
-        /// entry is parked; given if and only if a park policy is given</param>
+        /// <param name="idleEntryFactory">creates the idle entries that <see cref="Next"/> returns; given if
+        /// and only if a park policy is given</param>
         public SourcesList(bool circular, IEnumerable<CompositeEntry> initialList = null,
-            ParkPolicy parkPolicy = null,
-            (SourceFactory Factory, ActionApplierFactory ActionApplierFactory)? idleEntry = null)
+            ParkPolicy parkPolicy = null, IdleEntryFactory idleEntryFactory = null)
         {
-            if ((parkPolicy is null) != (idleEntry is null))
+            if ((parkPolicy is null) != (idleEntryFactory is null))
             {
-                throw new ArgumentException("A park policy and an idle entry must be given together.");
+                throw new ArgumentException("A park policy and an idle entry factory must be given together.");
             }
 
             _list = initialList == null ? new List<CompositeEntry>() : new List<CompositeEntry>(initialList);
             _circular = circular;
             _pos = 0;
             _parkPolicy = parkPolicy;
-            _idleEntry = idleEntry.HasValue
-                ? new CompositeEntry(idleEntry.Value.Factory, idleEntry.Value.ActionApplierFactory)
-                : null;
+            _idleEntryFactory = idleEntryFactory;
         }
 
         /// <summary>
@@ -62,16 +68,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// <param name="circular">whether to loop off the end of the list back to the start</param>
         /// <param name="factoryTuples">the ordered source factories, action applier factories and entry kinds</param>
         /// <param name="parkPolicy">how to park entries, or null if entries are never parked</param>
-        /// <param name="idleEntry">the factories of the entry that <see cref="Next"/> returns while every
-        /// entry is parked; given if and only if a park policy is given</param>
+        /// <param name="idleEntryFactory">creates the idle entries that <see cref="Next"/> returns; given if
+        /// and only if a park policy is given</param>
         public SourcesList(bool circular,
             IEnumerable<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
                 factoryTuples,
-            ParkPolicy parkPolicy = null,
-            (SourceFactory Factory, ActionApplierFactory ActionApplierFactory)? idleEntry = null)
+            ParkPolicy parkPolicy = null, IdleEntryFactory idleEntryFactory = null)
             : this(circular,
                 factoryTuples.Select(t => new CompositeEntry(t.Factory, t.ActionApplierFactory, t.Kind)),
-                parkPolicy, idleEntry)
+                parkPolicy, idleEntryFactory)
         {
         }
 
@@ -79,12 +84,20 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// Returns the entry to use next and moves the head to just after it.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// Without a park policy, that is the element at the head, or null if the list is empty or the head
-        /// is past the end. With a park policy, it is the first element from the head onward that is not
-        /// parked, wrapping around in a circular list. If every element that could be returned is parked, it
-        /// is the idle entry. It is null only when there is nothing to wait for.
+        /// is past the end.
+        /// </para>
+        /// <para>
+        /// With a park policy, the first call after a park returns an idle entry that waits out the delay
+        /// between a park and the next start. Otherwise it is the first element from the head onward that is
+        /// not parked, wrapping around in a circular list. If every element that could be returned is parked,
+        /// it is an idle entry that waits for the first of them to become usable, and the head moves to the
+        /// start, so that the call after that wait returns the most preferred usable element. It is null
+        /// only when there is nothing to wait for.
+        /// </para>
         /// </remarks>
-        /// <returns>the next entry, the idle entry, or null if there is none</returns>
+        /// <returns>the next entry, an idle entry, or null if there is none</returns>
         public CompositeEntry Next()
         {
             if (_parkPolicy is null)
@@ -107,6 +120,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 return result;
             }
 
+            if (_failoverDelayOwed)
+            {
+                _failoverDelayOwed = false;
+                return IdleEntry(_parkPolicy.NextFailoverDelay(), false);
+            }
+
             // The clock is read once, so that an entry cannot stop being parked between the two checks.
             var now = _parkPolicy.Now;
             var entry = NextEligible(now);
@@ -114,7 +133,21 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             {
                 return entry;
             }
-            return _list.Any(e => !IsEligible(e, now)) ? _idleEntry : null;
+
+            var wait = TimeUntilEarliestUnpark(now);
+            if (wait is null)
+            {
+                return null;
+            }
+
+            _pos = 0;
+            return IdleEntry(wait.Value, true);
+        }
+
+        private CompositeEntry IdleEntry(TimeSpan wait, bool everyEntryIsParked)
+        {
+            var (factory, actionApplierFactory) = _idleEntryFactory(wait, everyEntryIsParked);
+            return new CompositeEntry(factory, actionApplierFactory);
         }
 
         // Returns the first element from the head onward that is not parked, and moves the head to just after
@@ -165,14 +198,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         /// <summary>
         /// Returns whether <see cref="Park"/> would park the entry: the list has a park policy and the entry
-        /// is in the list. The idle entry and a removed entry cannot be parked.
+        /// is in the list. An idle entry and a removed entry cannot be parked.
         /// </summary>
         public bool CanPark(CompositeEntry entry) =>
             _parkPolicy != null && entry != null && _list.IndexOf(entry) >= 0;
 
         /// <summary>
         /// Parks an entry: <see cref="Next"/> skips it until its park delay has passed. Each park in a row
-        /// is longer than the last, until <see cref="ResetParkCount"/> is called for the entry.
+        /// is longer than the last, until <see cref="ResetParkCount"/> is called for the entry. The next
+        /// call to <see cref="Next"/> returns an idle entry for the delay that follows a park.
         /// </summary>
         /// <param name="entry">the entry to park</param>
         /// <returns>the park delay, or null if the entry cannot be parked</returns>
@@ -186,6 +220,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             entry.ParkCount++;
             var delay = _parkPolicy.ParkDelay(entry.ParkCount);
             entry.UnparkTime = _parkPolicy.Now + delay;
+            _failoverDelayOwed = true;
             return delay;
         }
 
@@ -235,14 +270,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// parked. An element whose park delay has passed is not parked, even if that has not been observed
         /// yet.
         /// </summary>
-        public TimeSpan? TimeUntilEarliestUnpark()
-        {
-            if (_parkPolicy is null)
-            {
-                return null;
-            }
+        public TimeSpan? TimeUntilEarliestUnpark() =>
+            _parkPolicy is null ? (TimeSpan?)null : TimeUntilEarliestUnpark(_parkPolicy.Now);
 
-            var now = _parkPolicy.Now;
+        private TimeSpan? TimeUntilEarliestUnpark(TimeSpan now)
+        {
             TimeSpan? earliest = null;
             foreach (var entry in _list)
             {
@@ -352,11 +384,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         /// <summary>
-        /// Reset the head position to the start of the list.
+        /// Reset the head position to the start of the list. A move to the start is not made to wait for
+        /// the delay that follows a park.
         /// </summary>
         public void Reset()
         {
             _pos = 0;
+            _failoverDelayOwed = false;
         }
 
         /// <summary>

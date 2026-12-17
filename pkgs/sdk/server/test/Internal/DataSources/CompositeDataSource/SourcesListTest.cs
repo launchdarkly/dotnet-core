@@ -350,22 +350,41 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         private static readonly SourceFactory IdleSourceFactory = sink => null;
 
+        private static readonly TimeSpan FailoverDelay = TimeSpan.FromSeconds(1);
+
+        // What the list asked of its idle entry factory, in order.
+        private readonly List<(TimeSpan Wait, bool EveryEntryIsParked)> _idleEntriesMade =
+            new List<(TimeSpan, bool)>();
+
+        private (SourceFactory, ActionApplierFactory) MakeIdleEntry(TimeSpan wait, bool everyEntryIsParked)
+        {
+            _idleEntriesMade.Add((wait, everyEntryIsParked));
+            return (IdleSourceFactory, null);
+        }
+
         // A parking list whose first park lasts one minute, with no jitter.
         private SourcesList ParkingList(ManualClock clock, bool circular, params string[] names) =>
             new SourcesList(circular, Entries(names),
-                new ParkPolicy(TimeSpan.FromMinutes(1), TimeSpan.FromHours(1), TimeSpan.FromSeconds(1),
+                new ParkPolicy(TimeSpan.FromMinutes(1), TimeSpan.FromHours(1), FailoverDelay,
                     () => clock.Now, delay => delay),
-                (IdleSourceFactory, null));
+                MakeIdleEntry);
 
         private static bool IsIdleEntry(CompositeEntry entry) => entry != null && entry.Factory == IdleSourceFactory;
 
+        // Takes the idle entry that the list returns once after a park, for the delay before the next start.
+        private void TakeFailoverDelay(SourcesList list)
+        {
+            Assert.True(IsIdleEntry(list.Next()));
+            Assert.Equal((FailoverDelay, false), _idleEntriesMade.Last());
+        }
+
         [Fact]
-        public void ParkPolicyAndIdleEntryMustBeGivenTogether()
+        public void ParkPolicyAndIdleEntryFactoryMustBeGivenTogether()
         {
             Assert.Throws<ArgumentException>(() =>
                 new SourcesList(true, Entries("a"), ParkPolicy.Default));
             Assert.Throws<ArgumentException>(() =>
-                new SourcesList(true, Entries("a"), null, (IdleSourceFactory, null)));
+                new SourcesList(true, Entries("a"), null, MakeIdleEntry));
         }
 
         [Fact]
@@ -387,6 +406,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var underTest = ParkingList(clock, true, "a", "b", "c");
 
             Assert.Equal(TimeSpan.FromMinutes(1), underTest.Park(Entry("b")));
+            TakeFailoverDelay(underTest);
 
             Assert.Equal("a", Name(underTest.Next()));
             Assert.Equal("c", Name(underTest.Next()));
@@ -399,6 +419,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var clock = new ManualClock();
             var underTest = ParkingList(clock, true, "a", "b");
             underTest.Park(Entry("a"));
+            TakeFailoverDelay(underTest);
 
             Assert.Equal("b", Name(underTest.Next()));
             Assert.Equal("b", Name(underTest.Next()));
@@ -408,25 +429,86 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
-        public void NextReturnsTheIdleEntryWhileEveryEntryIsParked()
+        public void NextReturnsAnIdleEntryOnceAfterAPark()
+        {
+            var clock = new ManualClock();
+            var underTest = ParkingList(clock, true, "a", "b");
+            Assert.Equal("a", Name(underTest.Next()));
+            underTest.Park(Entry("a"));
+
+            // The idle entry waits out the delay between a park and the next start.
+            var idle = underTest.Next();
+            Assert.True(IsIdleEntry(idle));
+            Assert.Null(idle.Kind);
+            Assert.Equal(new List<(TimeSpan, bool)> { (FailoverDelay, false) }, _idleEntriesMade);
+
+            // It is returned once, and then the entry after the parked one.
+            Assert.Equal("b", Name(underTest.Next()));
+            Assert.Equal("b", Name(underTest.Next()));
+            Assert.Single(_idleEntriesMade);
+        }
+
+        [Fact]
+        public void ResetCancelsTheIdleEntryThatFollowsAPark()
+        {
+            var clock = new ManualClock();
+            var underTest = ParkingList(clock, true, "a", "b");
+            underTest.Park(Entry("b"));
+
+            underTest.Reset();
+
+            Assert.Equal("a", Name(underTest.Next()));
+            Assert.Empty(_idleEntriesMade);
+        }
+
+        [Fact]
+        public void NextReturnsAnIdleEntryWhileEveryEntryIsParked()
         {
             var clock = new ManualClock();
             var underTest = ParkingList(clock, true, "a", "b");
             underTest.Park(Entry("a"));
+            clock.Now += TimeSpan.FromSeconds(20);
             underTest.Park(Entry("b"));
+            TakeFailoverDelay(underTest);
 
+            // The idle entry waits for the first park to end.
             var idle = underTest.Next();
             Assert.True(IsIdleEntry(idle));
             Assert.Null(idle.Kind);
-            Assert.Same(idle, underTest.Next());
+            Assert.Equal((TimeSpan.FromSeconds(40), true), _idleEntriesMade.Last());
 
-            // The idle entry is not in the list, so it cannot be parked or removed.
+            // Each idle entry is a new one, with the wait that remains.
+            clock.Now += TimeSpan.FromSeconds(10);
+            Assert.NotSame(idle, underTest.Next());
+            Assert.Equal((TimeSpan.FromSeconds(30), true), _idleEntriesMade.Last());
+
+            // An idle entry is not in the list, so it cannot be parked or removed.
             Assert.False(underTest.CanPark(idle));
             Assert.Null(underTest.Park(idle));
             Assert.False(underTest.Remove(idle));
 
+            clock.Now += TimeSpan.FromSeconds(30);
+            Assert.Equal("a", Name(underTest.Next()));
+        }
+
+        [Fact]
+        public void AfterTheWaitForAParkToEndTheMostPreferredUsableEntryIsNext()
+        {
+            var clock = new ManualClock();
+            var underTest = ParkingList(clock, true, "a", "b", "c");
+
+            // The head is left pointing at the last entry.
+            Assert.Equal("a", Name(underTest.Next()));
+            Assert.Equal("b", Name(underTest.Next()));
+
+            underTest.Park(Entry("a"));
+            underTest.Park(Entry("b"));
+            underTest.Park(Entry("c"));
+            TakeFailoverDelay(underTest);
+            Assert.True(IsIdleEntry(underTest.Next()));
+
             clock.Now += TimeSpan.FromMinutes(1);
-            Assert.False(IsIdleEntry(underTest.Next()));
+            Assert.Equal("a", Name(underTest.Next()));
         }
 
         [Fact]

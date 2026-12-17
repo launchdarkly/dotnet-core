@@ -1541,6 +1541,32 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
+        public async Task StartupFallbackWithOnlyParkedSourcesKeepsTheSourceUntilAParkEnds()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetHasOtherSource(false);
+            mockActionable.SetTimeUntilEarliestUnpark(TimeSpan.FromMilliseconds(50));
+            MakeApplierWithStartupFallback(mockActionable, () => false, TimeSpan.FromMilliseconds(20));
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (mockActionable.HasOtherSourceCallCount < 2 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            // The startup timeout passed, and was checked again when a park was due to end, but the only usable
+            // source was not restarted.
+            Assert.True(mockActionable.HasOtherSourceCallCount >= 2);
+            Assert.Empty(mockActionable.CallSequence);
+
+            // Once the park has ended, the next check falls back to that source.
+            mockActionable.SetHasOtherSource(true);
+            await WaitForCall(mockActionable, "StartCurrent");
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Fact]
         public async Task ApplierIgnoresStatusesFromItsSourceAfterTheStartupFallback()
         {
             var mockActionable = new MockCompositeSourceActionable();
@@ -1846,6 +1872,61 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     "the synchronizer was tried again before its park ended");
             }
             dataSource.Dispose();
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(false, 2)]
+        public async Task ReportedResetMakesTheNextParkTheFirstInARowAgain(bool reportsReset, int secondParkSeconds)
+        {
+            // The first data source built fails with a 401. Each one after that provides data, may report
+            // that its reset threshold is met, and then fails with a 401.
+            var builds = 0;
+            SourceFactory factory = updatesSink =>
+            {
+                var build = Interlocked.Increment(ref builds);
+                return new MockDataSourceWithInit(() =>
+                {
+                    if (build > 1)
+                    {
+                        updatesSink.Apply(EmptyFullChangeSet());
+                        updatesSink.UpdateStatus(DataSourceState.Valid, null,
+                            new StatusDetails { ResetThresholdMet = reportsReset });
+                    }
+                    updatesSink.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, true));
+                    return Task.CompletedTask;
+                });
+            };
+            var timings = new FDv2DataSource.Timings
+            {
+                InterruptedFallbackTimeout = TimeSpan.FromHours(1),
+                ValidRecoveryTimeout = TimeSpan.FromHours(1),
+                ParkPolicy = new ParkPolicy(TimeSpan.FromSeconds(1), TimeSpan.FromHours(1),
+                    TimeSpan.FromMilliseconds(20), jitter: delay => delay)
+            };
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory>(), new List<SourceFactory> { factory }, new List<SourceFactory>(),
+                TestLogger, timings: timings);
+
+            _ = dataSource.Start();
+
+            List<string> ParkWarnings() => LogCapture.GetMessages()
+                .Where(m => m.Level == LogLevel.Warn && m.Text.Contains("is backing off for"))
+                .Select(m => m.Text).ToList();
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (ParkWarnings().Count < 2 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20);
+            }
+            var warnings = ParkWarnings();
+            dataSource.Dispose();
+
+            // The first park is the initial delay. The second is the initial delay again only if the data
+            // source reported its reset threshold in between; otherwise it is twice as long.
+            Assert.True(warnings.Count >= 2, "the data source was not parked twice");
+            Assert.Contains("is backing off for 1 seconds", warnings[0]);
+            Assert.Contains("is backing off for " + secondParkSeconds + " seconds", warnings[1]);
         }
 
         [Fact]

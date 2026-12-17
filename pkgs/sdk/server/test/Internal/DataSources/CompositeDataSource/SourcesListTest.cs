@@ -388,6 +388,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
+        public void ListThatParksItsEntriesMustBeCircular()
+        {
+            var clock = new ManualClock();
+            Assert.Throws<ArgumentException>(() => ParkingList(clock, false, "a", "b"));
+        }
+
+        [Fact]
         public void ListWithoutAParkPolicyDoesNotPark()
         {
             var underTest = new SourcesList(true, Entries("a", "b"));

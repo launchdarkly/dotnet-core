@@ -47,12 +47,21 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// <param name="parkPolicy">how to park entries, or null if entries are never parked</param>
         /// <param name="idleEntryFactory">creates the idle entries that <see cref="Next"/> returns; given if
         /// and only if a park policy is given</param>
+        /// <exception cref="ArgumentException">if a park policy is given without an idle entry factory or the
+        /// reverse, or for a list that is not circular</exception>
         public SourcesList(bool circular, IEnumerable<CompositeEntry> initialList = null,
             ParkPolicy parkPolicy = null, IdleEntryFactory idleEntryFactory = null)
         {
             if ((parkPolicy is null) != (idleEntryFactory is null))
             {
                 throw new ArgumentException("A park policy and an idle entry factory must be given together.");
+            }
+
+            // A parked entry is used again once its park ends, which means going back to it. A list that is
+            // not circular never goes back.
+            if (parkPolicy != null && !circular)
+            {
+                throw new ArgumentException("A list that parks its entries must be circular.");
             }
 
             _list = initialList == null ? new List<CompositeEntry>() : new List<CompositeEntry>(initialList);
@@ -91,10 +100,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// <para>
         /// With a park policy, the first call after a park returns an idle entry that waits out the delay
         /// between a park and the next start. Otherwise it is the first element from the head onward that is
-        /// not parked, wrapping around in a circular list. If every element that could be returned is parked,
-        /// it is an idle entry that waits for the first of them to become usable, and the head moves to the
-        /// start, so that the call after that wait returns the most preferred usable element. It is null
-        /// only when there is nothing to wait for.
+        /// not parked, wrapping around to the start. If every element is parked, it is an idle entry that
+        /// waits for the first of them to become usable, and the head moves to the start, so that the call
+        /// after that wait returns the most preferred usable element. It is null only when the list is
+        /// empty.
         /// </para>
         /// </remarks>
         /// <returns>the next entry, an idle entry, or null if there is none</returns>
@@ -151,27 +160,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         // Returns the first element from the head onward that is not parked, and moves the head to just after
-        // it. A circular list wraps around to the start, so every element is considered once. If there is
-        // none, returns null and leaves the head where it was.
+        // it. The search wraps around to the start, so every element is considered once. If there is none,
+        // returns null and leaves the head where it was. A list that parks its entries is circular.
         private CompositeEntry NextEligible(TimeSpan now)
         {
             var count = _list.Count;
             for (var i = 0; i < count; i++)
             {
-                var index = _pos + i;
-                if (index >= count)
-                {
-                    if (!_circular)
-                    {
-                        break;
-                    }
-                    index -= count;
-                }
-
+                var index = (_pos + i) % count;
                 var candidate = _list[index];
                 if (IsEligible(candidate, now))
                 {
-                    _pos = _circular ? (index + 1) % count : index + 1;
+                    _pos = (index + 1) % count;
                     return candidate;
                 }
             }

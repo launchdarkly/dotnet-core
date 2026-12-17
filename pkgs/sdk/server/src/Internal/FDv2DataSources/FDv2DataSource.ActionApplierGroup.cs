@@ -16,13 +16,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// <remarks>
         /// <para>
         /// The group is the observer of the data source. It offers each update to its members in order, under
-        /// one lock, and stops as soon as it is retired. A member that moves the composite retires the group
+        /// one lock, and stops as soon as it is disposed of. A member that moves the composite disposes of the group
         /// first, which stops every member's timers and makes the group ignore the data source from then on.
         /// So at most one member moves the composite, and it moves it at most once.
         /// </para>
         /// <para>
         /// A member does not consume an update by seeing it. One update can concern several members, so each
-        /// member is offered every update until one of them retires the group.
+        /// member is offered every update until one of them disposes of the group.
         /// </para>
         /// <para>
         /// Members are created in order, under the group's lock, when the group is created. A member creates
@@ -31,15 +31,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// </para>
         /// <para>
         /// Members call into the composite while holding the group's lock, so the composite must not take the
-        /// group's lock while holding its own. It retires the group only after releasing its own lock.
+        /// group's lock while holding its own. It disposes of the group only after releasing its own lock.
         /// </para>
         /// </remarks>
-        internal sealed class ActionApplierGroup : IDataSourceObserver, IRetirable
+        internal sealed class ActionApplierGroup : IDataSourceObserver, IDisposable
         {
             private readonly object _lock = new object();
             private readonly List<ActionApplierGroupMember> _members = new List<ActionApplierGroupMember>();
             private readonly List<TimedCondition> _timers = new List<TimedCondition>();
-            private bool _retired;
+            private bool _disposed;
 
             /// <summary>
             /// The composite that the members move.
@@ -68,7 +68,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 {
                     foreach (var member in _members)
                     {
-                        if (_retired)
+                        if (_disposed)
                         {
                             return;
                         }
@@ -88,7 +88,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     {
                         foreach (var member in _members)
                         {
-                            if (_retired)
+                            if (_disposed)
                             {
                                 return;
                             }
@@ -98,7 +98,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
                     foreach (var member in _members)
                     {
-                        if (_retired)
+                        if (_disposed)
                         {
                             return;
                         }
@@ -111,16 +111,16 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             /// Stops every timer and makes the group ignore its data source from now on, without moving the
             /// composite.
             /// </summary>
-            public void Retire()
+            public void Dispose()
             {
                 lock (_lock)
                 {
-                    if (_retired)
+                    if (_disposed)
                     {
                         return;
                     }
 
-                    _retired = true;
+                    _disposed = true;
                     foreach (var timer in _timers)
                     {
                         timer.Disarm();
@@ -129,7 +129,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             }
 
             /// <summary>
-            /// Retires the group and then moves the composite, unless the group has already been retired.
+            /// Disposes of the group and then moves the composite, unless the group has already been disposed of.
             /// This is the only way a member moves the composite. The caller holds the group's lock, as a
             /// member does in its hooks and timer callbacks.
             /// </summary>
@@ -137,18 +137,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             /// <returns>true if the composite was moved</returns>
             internal bool TryMove(Action<ICompositeSourceActionable> move)
             {
-                if (_retired)
+                if (_disposed)
                 {
                     return false;
                 }
 
-                Retire();
+                Dispose();
                 move(Actionable);
                 return true;
             }
 
             /// <summary>
-            /// Creates a timer whose callback runs while the group's lock is held, and that retiring the group
+            /// Creates a timer whose callback runs while the group's lock is held, and that disposing of the group
             /// stops. A member calls this from its constructor.
             /// </summary>
             internal TimedCondition CreateTimer(TimeSpan timeout, Action onMet)
@@ -163,7 +163,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// One concern of an <see cref="ActionApplierGroup"/>. A member only works inside a group.
         /// </summary>
         /// <remarks>
-        /// The group calls the hooks while holding its lock, and only while it has not been retired. Each hook
+        /// The group calls the hooks while holding its lock, and only while it has not been disposed of. Each hook
         /// does nothing by default, so a member overrides only the ones it is concerned with.
         /// </remarks>
         internal abstract class ActionApplierGroupMember

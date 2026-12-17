@@ -94,10 +94,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         /// <summary>
-        /// Retires the group when an update carries the FDv1 fallback directive.
+        /// Disposes of the group when an update carries the FDv1 fallback directive.
         /// </summary>
         /// <remarks>
-        /// The FDv1 fallback applier of the outer composite owns that transition. Retiring the group means that
+        /// The FDv1 fallback applier of the outer composite owns that transition. Disposing of the group means that
         /// no other member starts another synchronizer before the outer composite disposes this one.
         /// </remarks>
         internal sealed class ActionApplierYieldToDirective : ActionApplierGroupMember
@@ -110,7 +110,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             {
                 if (newError?.FDv1Fallback == true)
                 {
-                    Group.Retire();
+                    Group.Dispose();
                 }
             }
         }

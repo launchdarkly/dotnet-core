@@ -17,7 +17,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public void GroupOffersAStatusToItsMembersInOrderAndStopsOnceRetired()
+        public void GroupOffersAStatusToItsMembersInOrderAndStopsOnceDisposed()
         {
             var seen = new List<string>();
             var group = new FDv2DataSource.ActionApplierGroup(new RecordingActionable(), TestLogger,
@@ -28,7 +28,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             group.UpdateStatus(DataSourceState.Interrupted, null);
             group.UpdateStatus(DataSourceState.Valid, null);
 
-            // The second member moved the composite, which retired the group before the third member saw the
+            // The second member moved the composite, which disposed of the group before the third member saw the
             // status, and the group ignores every later status.
             Assert.Equal(new List<string> { "first", "second" }, seen);
         }
@@ -60,7 +60,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public void DirectiveRetiresTheGroupBeforeAnyOtherMemberActs()
+        public void DirectiveDisposesTheGroupBeforeAnyOtherMemberActs()
         {
             var actionable = new RecordingActionable();
             var group = FDv2DataSource.CreateSynchronizerApplierGroup(actionable, TestLogger,
@@ -91,7 +91,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public async Task DisposingTheCompositeRetiresTheApplierGroup()
+        public async Task DisposingTheCompositeDisposesTheApplierGroup()
         {
             RecordingActionable recorder = null;
             ActionApplierFactory applierFactory = actionable =>
@@ -117,7 +117,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             await sourceStarted.Task;
             composite.Dispose();
 
-            // The interrupted fallback was armed, but disposing the composite retired the group, so the timer
+            // The interrupted fallback was armed, but disposing the composite disposed of the group, so the timer
             // never moves the composite.
             await Task.Delay(TimeSpan.FromMilliseconds(400));
             Assert.Empty(recorder.Calls);
@@ -152,7 +152,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             Assert.True(inCallback.Wait(TimeSpan.FromSeconds(5)), "the startup fallback did not run");
 
             // The composite disposes of the source while the callback holds the group's lock and is about to
-            // call into the composite. The composite must not hold its own lock while it retires the group.
+            // call into the composite. The composite must not hold its own lock while it disposes of the group.
             var disposeTask = Task.Run(() => composite.Dispose());
             await Task.Delay(TimeSpan.FromMilliseconds(100));
             proceed.Set();

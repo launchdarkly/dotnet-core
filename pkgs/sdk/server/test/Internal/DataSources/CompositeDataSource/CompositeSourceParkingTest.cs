@@ -159,7 +159,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         [Fact]
         public async Task DisposingTheCompositeWhileIdleCancelsTheWait()
         {
-            var parkDelay = TimeSpan.FromMilliseconds(200);
+            // The park is long compared with the pause before the composite is disposed, so that the composite
+            // is still idle then, even when the test runs late on a busy machine.
+            var parkDelay = TimeSpan.FromSeconds(2);
             var builds = new BuildRecorder();
             var composite = new CompositeSource("synchronizers", new CapturingDataSourceUpdatesWithHeaders(),
                 new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
@@ -180,7 +182,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         [Fact]
         public async Task DisposingTheCompositeDuringTheDelayAfterAParkStartsNothing()
         {
-            var failoverDelay = TimeSpan.FromMilliseconds(300);
+            // The delay is long compared with the pause before the composite is disposed, so that the delay is
+            // still running then, even when the test runs late on a busy machine.
+            var failoverDelay = TimeSpan.FromSeconds(2);
             var builds = new BuildRecorder();
             var composite = new CompositeSource("synchronizers", new CapturingDataSourceUpdatesWithHeaders(),
                 new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>

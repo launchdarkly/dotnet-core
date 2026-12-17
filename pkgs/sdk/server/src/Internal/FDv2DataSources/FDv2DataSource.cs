@@ -23,7 +23,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             public TimeSpan StartupFallbackTimeout { get; set; } = DefaultStartupFallbackTimeout;
             public TimeSpan InterruptedFallbackTimeout { get; set; } = DefaultInterruptedFallbackTimeout;
             public TimeSpan ValidRecoveryTimeout { get; set; } = DefaultValidRecoveryTimeout;
-            public TimeSpan RecheckInterval { get; set; } = DefaultRecheckInterval;
             public ParkPolicy ParkPolicy { get; set; } = ParkPolicy.Default;
         }
 
@@ -69,8 +68,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             ActionApplierFactory fastFallbackApplierFactory = (actionable) => new ActionApplierFastFallback(actionable);
             ActionApplierFactory fdv1SynchronizerApplierFactory =
                 (actionable) => CreateSynchronizerApplierGroup(actionable, sublogger,
-                    timings.InterruptedFallbackTimeout, timings.ValidRecoveryTimeout,
-                    recheckInterval: timings.RecheckInterval);
+                    timings.InterruptedFallbackTimeout, timings.ValidRecoveryTimeout);
 
             // Before any data has been applied, a synchronizer that stays silent is abandoned after a short
             // startup timeout, if another synchronizer can take over.
@@ -79,8 +77,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 (actionable) => CreateSynchronizerApplierGroup(actionable, sublogger,
                     timings.InterruptedFallbackTimeout, timings.ValidRecoveryTimeout,
                     () => dataAppliedObserver.DataApplied,
-                    startupFallbackTimeout ?? timings.StartupFallbackTimeout,
-                    timings.RecheckInterval);
+                    startupFallbackTimeout ?? timings.StartupFallbackTimeout);
 
             // The FDv1 fallback applier is phase-agnostic: when the directive is observed it
             // calls BlockAll(FDv2) to remove every FDv2 entry from the outer list, then GoToNext

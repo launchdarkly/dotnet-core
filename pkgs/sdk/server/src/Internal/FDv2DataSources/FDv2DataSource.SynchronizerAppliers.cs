@@ -14,12 +14,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         internal static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
 
         /// <summary>
-        /// How often a condition that has been met, but could not move the composite because no other
-        /// synchronizer was usable, is checked again.
-        /// </summary>
-        internal static readonly TimeSpan DefaultRecheckInterval = TimeSpan.FromSeconds(10);
-
-        /// <summary>
         /// Creates the action appliers for a synchronizer.
         /// </summary>
         /// <remarks>
@@ -31,7 +25,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// </para>
         /// <para>
         /// A fallback or recovery that is due when no other synchronizer can take over does not move the
-        /// composite. It is checked again periodically while its condition still holds.
+        /// composite. Only the end of a park can make another synchronizer usable, so it is checked again when
+        /// the next park ends, and not at all while no synchronizer is parked.
         /// </para>
         /// </remarks>
         /// <param name="actionable">the composite that the appliers move</param>
@@ -43,15 +38,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// startup fallback</param>
         /// <param name="startupFallbackTimeout">how long the synchronizer may go without providing data while
         /// the data system has none</param>
-        /// <param name="recheckInterval">how often a condition that could not move the composite is checked
-        /// again; null for the default</param>
         /// <returns>the appliers, as a group</returns>
         internal static ActionApplierGroup CreateSynchronizerApplierGroup(ICompositeSourceActionable actionable,
             Logger logger, TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout,
-            Func<bool> hasDataBeenApplied = null, TimeSpan startupFallbackTimeout = default,
-            TimeSpan? recheckInterval = null)
+            Func<bool> hasDataBeenApplied = null, TimeSpan startupFallbackTimeout = default)
         {
-            var recheck = recheckInterval ?? DefaultRecheckInterval;
             var memberFactories = new List<Func<ActionApplierGroup, ActionApplierGroupMember>>
             {
                 group => new ActionApplierYieldToDirective(group),
@@ -60,11 +51,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             if (hasDataBeenApplied != null)
             {
                 memberFactories.Add(group =>
-                    new ActionApplierStartupFallback(group, hasDataBeenApplied, startupFallbackTimeout, recheck));
+                    new ActionApplierStartupFallback(group, hasDataBeenApplied, startupFallbackTimeout));
             }
-            memberFactories.Add(group =>
-                new ActionApplierInterruptedFallback(group, interruptedFallbackTimeout, recheck));
-            memberFactories.Add(group => new ActionApplierRecovery(group, validRecoveryTimeout, recheck));
+            memberFactories.Add(group => new ActionApplierInterruptedFallback(group, interruptedFallbackTimeout));
+            memberFactories.Add(group => new ActionApplierRecovery(group, validRecoveryTimeout));
             memberFactories.Add(group => new ActionApplierParkCountReset(group));
 
             return new ActionApplierGroup(actionable, logger, memberFactories.ToArray());
@@ -86,6 +76,21 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             actionable.DisposeCurrent();
             actionable.GoToNext();
             actionable.StartCurrent();
+        }
+
+        // Arms a timer to end when the first parked source may be used again. With no parked source, no other
+        // source can become usable, so the timer is left disarmed.
+        //
+        // The caller reads the time until the earliest unpark before it checks whether another source is
+        // usable. A park that ends between the two is then seen by the check, and one that ends after the
+        // check is covered by the timer.
+        private static void ArmUntilEarliestUnpark(TimedCondition timer, TimeSpan? timeUntilEarliestUnpark)
+        {
+            if (timeUntilEarliestUnpark.HasValue)
+            {
+                var minimum = ActionApplierWaitForUnpark.MinimumWait;
+                timer.Arm(timeUntilEarliestUnpark.Value > minimum ? timeUntilEarliestUnpark.Value : minimum);
+            }
         }
 
         /// <summary>
@@ -152,15 +157,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             private readonly Func<bool> _hasDataBeenApplied;
             private readonly TimeSpan _timeout;
             private readonly TimedCondition _timer;
-            private readonly TimedCondition _recheck;
+
+            // Armed, for the time until the next park ends, once the timeout has passed while no other source
+            // could take over.
+            private readonly TimedCondition _unparkWait;
 
             public ActionApplierStartupFallback(ActionApplierGroup group, Func<bool> hasDataBeenApplied,
-                TimeSpan timeout, TimeSpan recheckInterval) : base(group)
+                TimeSpan timeout) : base(group)
             {
                 _hasDataBeenApplied = hasDataBeenApplied ?? throw new ArgumentNullException(nameof(hasDataBeenApplied));
                 _timeout = timeout;
                 _timer = group.CreateTimer(timeout, OnTimeout);
-                _recheck = group.CreateTimer(recheckInterval, OnTimeout);
+                _unparkWait = group.CreateTimer(TimeSpan.Zero, OnTimeout);
 
                 // A group is created each time its source becomes the current source, so this times the source
                 // from when it is started.
@@ -186,7 +194,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             private void Stop()
             {
                 _timer.Disarm();
-                _recheck.Disarm();
+                _unparkWait.Disarm();
             }
 
             private void OnTimeout()
@@ -196,11 +204,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     return;
                 }
 
-                // With no other source, the current source keeps running, and the condition is checked again
-                // in case another source becomes usable.
+                // With no other source, the current source keeps running. Another source can only become
+                // usable when its park ends, so the condition is checked again then.
+                var timeUntilEarliestUnpark = Group.Actionable.TimeUntilEarliestUnpark();
                 if (!Group.Actionable.HasOtherSource())
                 {
-                    _recheck.Arm();
+                    ArmUntilEarliestUnpark(_unparkWait, timeUntilEarliestUnpark);
                     return;
                 }
 
@@ -218,18 +227,20 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         {
             private readonly TimeSpan _timeout;
             private readonly TimedCondition _timer;
-            private readonly TimedCondition _recheck;
+
+            // Armed, for the time until the next park ends, once the timeout has passed while no other source
+            // could take over.
+            private readonly TimedCondition _unparkWait;
 
             // True once the timeout has passed while no other source could take over. A later interruption
             // does not start the timeout again; only a status other than interrupted ends this.
-            private bool _rechecking;
+            private bool _timedOut;
 
-            public ActionApplierInterruptedFallback(ActionApplierGroup group, TimeSpan timeout,
-                TimeSpan recheckInterval) : base(group)
+            public ActionApplierInterruptedFallback(ActionApplierGroup group, TimeSpan timeout) : base(group)
             {
                 _timeout = timeout;
                 _timer = group.CreateTimer(timeout, OnTimeout);
-                _recheck = group.CreateTimer(recheckInterval, OnTimeout);
+                _unparkWait = group.CreateTimer(TimeSpan.Zero, OnTimeout);
             }
 
             internal override void OnStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
@@ -238,7 +249,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 {
                     case DataSourceState.Interrupted:
                         // Arming an armed timer keeps its deadline, so repeated interruptions keep the first one.
-                        if (!_rechecking)
+                        if (!_timedOut)
                         {
                             _timer.Arm();
                         }
@@ -247,8 +258,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         break;
                     default:
                         _timer.Disarm();
-                        _recheck.Disarm();
-                        _rechecking = false;
+                        _unparkWait.Disarm();
+                        _timedOut = false;
                         break;
                 }
             }
@@ -256,11 +267,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             private void OnTimeout()
             {
                 // With no other source, the current source keeps running. Falling back to the same source would
-                // only restart it.
+                // only restart it. Another source can only become usable when its park ends, so the condition
+                // is checked again then.
+                var timeUntilEarliestUnpark = Group.Actionable.TimeUntilEarliestUnpark();
                 if (!Group.Actionable.HasOtherSource())
                 {
-                    _rechecking = true;
-                    _recheck.Arm();
+                    _timedOut = true;
+                    ArmUntilEarliestUnpark(_unparkWait, timeUntilEarliestUnpark);
                     return;
                 }
 
@@ -277,25 +290,27 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// <remarks>
         /// The timeout starts whenever the source is not first in the list, whether or not a more preferred
         /// source can be used at that moment. A more preferred source may be parked, and its park may end before
-        /// the timeout does. Whether one can be used is checked when the timeout ends, and again periodically
-        /// while the source stays valid.
+        /// the timeout does. Whether one can be used is checked when the timeout ends, and again each time a
+        /// park ends while the source stays valid.
         /// </remarks>
         internal sealed class ActionApplierRecovery : ActionApplierGroupMember
         {
             private readonly TimeSpan _timeout;
             private readonly TimedCondition _timer;
-            private readonly TimedCondition _recheck;
+
+            // Armed, for the time until the next park ends, once the timeout has passed while no more preferred
+            // source was usable.
+            private readonly TimedCondition _unparkWait;
 
             // True once the timeout has passed while no more preferred source was usable. A later valid status
             // does not start the timeout again; only a status other than valid ends this.
-            private bool _rechecking;
+            private bool _timedOut;
 
-            public ActionApplierRecovery(ActionApplierGroup group, TimeSpan timeout, TimeSpan recheckInterval)
-                : base(group)
+            public ActionApplierRecovery(ActionApplierGroup group, TimeSpan timeout) : base(group)
             {
                 _timeout = timeout;
                 _timer = group.CreateTimer(timeout, OnTimeout);
-                _recheck = group.CreateTimer(recheckInterval, OnTimeout);
+                _unparkWait = group.CreateTimer(TimeSpan.Zero, OnTimeout);
             }
 
             internal override void OnStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
@@ -303,7 +318,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 switch (newState)
                 {
                     case DataSourceState.Valid:
-                        if (!_rechecking && !Group.Actionable.IsAtFirst())
+                        if (!_timedOut && !Group.Actionable.IsAtFirst())
                         {
                             _timer.Arm();
                         }
@@ -312,18 +327,21 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         break;
                     default:
                         _timer.Disarm();
-                        _recheck.Disarm();
-                        _rechecking = false;
+                        _unparkWait.Disarm();
+                        _timedOut = false;
                         break;
                 }
             }
 
             private void OnTimeout()
             {
+                // A more preferred source can only become usable when its park ends. The park that ends next
+                // may belong to a less preferred source, in which case this waits for the one after it.
+                var timeUntilEarliestUnpark = Group.Actionable.TimeUntilEarliestUnpark();
                 if (!Group.Actionable.HasMorePreferredEligible())
                 {
-                    _rechecking = true;
-                    _recheck.Arm();
+                    _timedOut = true;
+                    ArmUntilEarliestUnpark(_unparkWait, timeUntilEarliestUnpark);
                     return;
                 }
 

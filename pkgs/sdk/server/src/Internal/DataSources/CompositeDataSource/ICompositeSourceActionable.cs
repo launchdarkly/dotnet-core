@@ -85,7 +85,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         /// <summary>
         /// Returns how long it is until the first parked entry may be used again, or null if no entry is
-        /// parked.
+        /// parked. An entry whose park delay has passed is not parked.
         /// </summary>
         TimeSpan? TimeUntilEarliestUnpark();
     }

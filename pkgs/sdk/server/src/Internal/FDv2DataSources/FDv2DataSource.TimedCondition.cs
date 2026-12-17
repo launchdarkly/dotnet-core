@@ -10,7 +10,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// A condition that is met when it stays armed for its timeout.
         /// </summary>
         /// <remarks>
-        /// The owner must hold the lock object when it calls <see cref="Arm"/> or <see cref="Disarm"/>. When the
+        /// The owner must hold the lock object when it calls <see cref="Arm()"/> or <see cref="Disarm"/>. When the
         /// condition is met, the callback runs while the condition holds the lock object. The condition does not
         /// act on its own: the owner decides what to do in the callback.
         /// </remarks>
@@ -31,7 +31,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             /// <summary>
             /// Starts the timeout. Does nothing if the condition is already armed.
             /// </summary>
-            public void Arm()
+            public void Arm() => Arm(_timeout);
+
+            /// <summary>
+            /// Starts a timeout of the given length, in place of the condition's own. Does nothing if the
+            /// condition is already armed.
+            /// </summary>
+            public void Arm(TimeSpan timeout)
             {
                 if (_canceller != null)
                 {
@@ -46,7 +52,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 {
                     try
                     {
-                        await Task.Delay(_timeout, cancellationToken);
+                        await Task.Delay(timeout, cancellationToken);
                     }
                     catch (OperationCanceledException)
                     {

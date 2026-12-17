@@ -1601,12 +1601,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
-        public async Task InterruptedFallbackWithNoOtherSourceKeepsTheSourceAndChecksAgain()
+        public async Task InterruptedFallbackWithOnlyParkedSourcesKeepsTheSourceUntilAParkEnds()
         {
             var mockActionable = new MockCompositeSourceActionable();
             mockActionable.SetHasOtherSource(false);
+            mockActionable.SetTimeUntilEarliestUnpark(TimeSpan.FromMilliseconds(50));
             var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
-                TimeSpan.FromMilliseconds(50), TimeSpan.FromHours(1), recheckInterval: TimeSpan.FromMilliseconds(50));
+                TimeSpan.FromMilliseconds(50), TimeSpan.FromHours(1));
 
             applier.UpdateStatus(DataSourceState.Interrupted, null);
             var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -1615,15 +1616,37 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 await Task.Delay(10);
             }
 
-            // The timeout passed and was checked again, but the only source was not restarted.
+            // The timeout passed, and was checked again when a park was due to end, but the only usable source
+            // was not restarted.
             Assert.True(mockActionable.HasOtherSourceCallCount >= 2);
             Assert.Empty(mockActionable.CallSequence);
 
-            // Once another source can take over, the next check falls back to it.
+            // Once the park has ended, the next check falls back to that source.
             mockActionable.SetHasOtherSource(true);
             await WaitForCall(mockActionable, "StartCurrent");
             Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
                 mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task InterruptedFallbackWithNoOtherSourceAndNothingParkedIsNotCheckedAgain()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetHasOtherSource(false);
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
+                TimeSpan.FromMilliseconds(20), TimeSpan.FromHours(1));
+
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (mockActionable.HasOtherSourceCallCount == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(300));
+
+            // No park is due to end, so no other source can become usable, and nothing is scheduled.
+            Assert.Equal(1, mockActionable.HasOtherSourceCallCount);
+            Assert.Empty(mockActionable.CallSequence);
         }
 
         [Fact]
@@ -1632,14 +1655,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var mockActionable = new MockCompositeSourceActionable();
             mockActionable.SetIsAtFirst(false);
             mockActionable.SetHasMorePreferredEligible(false);
+            mockActionable.SetTimeUntilEarliestUnpark(TimeSpan.FromMilliseconds(50));
             var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
-                TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(50), recheckInterval: TimeSpan.FromMilliseconds(50));
+                TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(50));
 
             applier.UpdateStatus(DataSourceState.Valid, null);
             await Task.Delay(TimeSpan.FromMilliseconds(200));
             Assert.Empty(mockActionable.CallSequence);
 
-            // The more preferred source becomes usable, for example because its park ended.
+            // The more preferred source's park ends, and the check made at that time recovers to it.
             mockActionable.SetHasMorePreferredEligible(true);
             await WaitForCall(mockActionable, "StartCurrent");
             Assert.Equal(new List<string> { "DisposeCurrent", "GoToFirst", "StartCurrent" },
@@ -1732,7 +1756,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             StartupFallbackTimeout = TimeSpan.FromSeconds(10),
             InterruptedFallbackTimeout = TimeSpan.FromHours(1),
             ValidRecoveryTimeout = TimeSpan.FromMilliseconds(300),
-            RecheckInterval = TimeSpan.FromMilliseconds(50),
             ParkPolicy = new ParkPolicy(TimeSpan.FromMilliseconds(400), TimeSpan.FromHours(1),
                 TimeSpan.FromMilliseconds(20), jitter: delay => delay)
         };
@@ -2016,7 +2039,24 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 }
             }
 
-            public TimeSpan? TimeUntilEarliestUnpark() => null;
+            private TimeSpan? _timeUntilEarliestUnpark;
+
+            // Unless set, no source is parked.
+            public TimeSpan? TimeUntilEarliestUnpark()
+            {
+                lock (_lock)
+                {
+                    return _timeUntilEarliestUnpark;
+                }
+            }
+
+            public void SetTimeUntilEarliestUnpark(TimeSpan? value)
+            {
+                lock (_lock)
+                {
+                    _timeUntilEarliestUnpark = value;
+                }
+            }
 
             public void Reset()
             {

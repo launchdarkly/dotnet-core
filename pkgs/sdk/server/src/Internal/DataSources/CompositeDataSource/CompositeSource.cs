@@ -408,7 +408,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             return false;
         }
 
-        // This method must only be called while holding _lock.
+        // An entry whose park delay has passed is not parked, even if that has not been observed yet, so it is
+        // not counted here. This method must only be called while holding _lock.
         private TimeSpan? TimeUntilEarliestUnparkUnderLock()
         {
             var now = _parkPolicy.Now;
@@ -416,17 +417,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             for (var i = 0; i < _sourcesList.Length; i++)
             {
                 var unparkTime = _sourcesList[i].UnparkTime;
-                if (unparkTime.HasValue && (earliest is null || unparkTime.Value < earliest.Value))
+                if (unparkTime.HasValue && now < unparkTime.Value &&
+                    (earliest is null || unparkTime.Value < earliest.Value))
                 {
                     earliest = unparkTime;
                 }
             }
-            if (earliest is null)
-            {
-                return null;
-            }
-            var wait = earliest.Value - now;
-            return wait < TimeSpan.Zero ? TimeSpan.Zero : wait;
+            return earliest - now;
         }
 
         // Starts the next entry after the failover delay. This method must only be called while holding _lock.

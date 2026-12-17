@@ -167,7 +167,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 // When the FDv1 directive rides on the status, the FDv1 fallback applier owns the
                 // transition. Bail so we don't double-advance the inner initializers list.
@@ -218,7 +219,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 if (newState != DataSourceState.Off) return;
                 if (newError?.FDv1Fallback == true) return;
@@ -275,7 +277,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 if (newError?.FDv1Fallback != true) return;
                 Trigger();
@@ -316,7 +319,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _dataApplied = true;
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
             }
         }
@@ -348,7 +352,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _initializationTracker.Apply(changeSet, _category);
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 _initializationTracker.UpdateStatus(newState, newError, _category);
             }

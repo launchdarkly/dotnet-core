@@ -171,6 +171,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
         }
 
+        // The details are only for the action appliers of a composite data source, so the status is the
+        // same as without them.
+        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details) =>
+            UpdateStatus(newState, newError);
+
         #endregion
 
         #region IDisposable method

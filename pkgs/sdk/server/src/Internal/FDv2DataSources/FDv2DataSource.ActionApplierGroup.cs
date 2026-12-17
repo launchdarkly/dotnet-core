@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using LaunchDarkly.Logging;
 using LaunchDarkly.Sdk.Server.Interfaces;
 using LaunchDarkly.Sdk.Server.Internal.DataSources;
+using LaunchDarkly.Sdk.Server.Subsystems;
 using static LaunchDarkly.Sdk.Server.Subsystems.DataStoreTypes;
 
 namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
@@ -76,10 +77,25 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 }
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 lock (_lock)
                 {
+                    // A reset reported with a status is applied before anything the same status leads to, such
+                    // as a failure that it also reports.
+                    if (details.ResetThresholdMet)
+                    {
+                        foreach (var member in _members)
+                        {
+                            if (_retired)
+                            {
+                                return;
+                            }
+                            member.OnResetThresholdMet();
+                        }
+                    }
+
                     foreach (var member in _members)
                     {
                         if (_retired)
@@ -170,6 +186,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             /// Called when the data source applies data.
             /// </summary>
             internal virtual void OnData()
+            {
+            }
+
+            /// <summary>
+            /// Called when the data source reports that it has operated healthily for long enough that a
+            /// failure from now on should be treated as the first one. It is called before
+            /// <see cref="OnStatus"/> for the status the data source reported it with.
+            /// </summary>
+            internal virtual void OnResetThresholdMet()
             {
             }
         }

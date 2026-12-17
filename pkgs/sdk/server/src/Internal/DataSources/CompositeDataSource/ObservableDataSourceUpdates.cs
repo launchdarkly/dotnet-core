@@ -44,15 +44,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
         
         /// <inheritdoc/>
-        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError) =>
+            UpdateStatus(newState, newError, new StatusDetails());
+
+        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details)
         {
-            // First invoke on the primary
+            // First invoke on the primary. The details are for the observers only, so they are not passed on.
             _primary.UpdateStatus(newState, newError);
 
             // Then invoke on the secondaries
             foreach (var secondary in _secondaries)
             {
-                secondary.UpdateStatus(newState, newError);
+                secondary.UpdateStatus(newState, newError, details);
             }
         }
 

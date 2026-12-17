@@ -40,6 +40,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
         public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError) =>
             _destination.UpdateStatus(newState, newError);
 
+        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details) =>
+            _destination.UpdateStatus(newState, newError, details);
+
         public bool Init(DataStoreTypes.FullDataSet<DataStoreTypes.ItemDescriptor> allData)
         {
             return InitWithHeaders(allData, new List<KeyValuePair<string, IEnumerable<string>>>());

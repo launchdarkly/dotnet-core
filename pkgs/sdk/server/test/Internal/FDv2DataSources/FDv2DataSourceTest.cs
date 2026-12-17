@@ -2556,7 +2556,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             public int UpdateStatusCallCount { get; private set; }
             public int ApplyCallCount { get; private set; }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
                 => UpdateStatusCallCount++;
 
             public void Apply(ChangeSet<ItemDescriptor> changeSet) => ApplyCallCount++;

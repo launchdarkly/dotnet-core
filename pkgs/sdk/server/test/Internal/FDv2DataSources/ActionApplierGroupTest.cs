@@ -34,6 +34,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
+        public void GroupOffersAResetToEveryMemberBeforeTheStatusItCameWith()
+        {
+            var seen = new List<string>();
+            var group = new FDv2DataSource.ActionApplierGroup(new RecordingActionable(), TestLogger,
+                g => new RecordingMember(g, "first", seen, moves: false),
+                g => new RecordingMember(g, "second", seen, moves: false));
+
+            group.UpdateStatus(DataSourceState.Interrupted, null, new StatusDetails { ResetThresholdMet = true });
+
+            Assert.Equal(new List<string> { "first reset", "second reset", "first", "second" }, seen);
+        }
+
+        [Fact]
         public void DirectiveRetiresTheGroupBeforeAnyOtherMemberActs()
         {
             var actionable = new RecordingActionable();
@@ -156,6 +169,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 {
                     Group.TryMove(actionable => actionable.GoToNext());
                 }
+            }
+
+            internal override void OnResetThresholdMet()
+            {
+                _seen.Add(_name + " reset");
             }
         }
 

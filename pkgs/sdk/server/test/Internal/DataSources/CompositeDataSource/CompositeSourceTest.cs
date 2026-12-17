@@ -598,6 +598,75 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             compositeSource.Dispose();
         }
 
+        [Fact]
+        public async Task StatusDetailsReachTheAppliersButNotTheStatusThatGoesOutward()
+        {
+            var outwardSink = new CapturingDataSourceUpdatesWithHeaders();
+            var observer = new DetailsRecordingObserver();
+            IDataSourceUpdatesV2 sourceSink = null;
+            SourceFactory sourceFactory = (updatesSink) =>
+            {
+                sourceSink = updatesSink;
+                return new MockDataSourceWithStatusSequence(new DataSourceState[0]);
+            };
+            var compositeSource = new CompositeSource("test-composite", outwardSink,
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (sourceFactory, actionable => observer, CompositeEntryKind.FDv2)
+                }, TestLogger);
+            await compositeSource.Start();
+
+            var reset = new StatusDetails { ResetThresholdMet = true };
+            sourceSink.UpdateStatus(DataSourceState.Valid, null);
+            sourceSink.UpdateStatus(DataSourceState.Valid, null, reset);
+
+            // The applier sees both statuses and the details of the second.
+            Assert.Equal(new List<(DataSourceState, bool)>
+                {
+                    (DataSourceState.Valid, false),
+                    (DataSourceState.Valid, true)
+                },
+                observer.Updates);
+
+            // Outward, the repeated status is dropped and no details are passed on.
+            Assert.Single(outwardSink.AllStatusDetails);
+            Assert.All(outwardSink.AllStatusDetails, details => Assert.False(details.ResetThresholdMet));
+
+            compositeSource.Dispose();
+        }
+
+        [Fact]
+        public async Task StatusDetailsFromADataSourceTheCompositeHasLeftAreDropped()
+        {
+            var observer = new DetailsRecordingObserver();
+            IDataSourceUpdatesV2 firstSourceSink = null;
+            SourceFactory firstSourceFactory = (updatesSink) =>
+            {
+                firstSourceSink = updatesSink;
+                return new MockDataSourceWithStatusSequence(new DataSourceState[0]);
+            };
+            SourceFactory secondSourceFactory = (updatesSink) =>
+                new MockDataSourceWithStatusSequence(new DataSourceState[0]);
+            ICompositeSourceActionable actionable = null;
+            var compositeSource = new CompositeSource("test-composite", new CapturingDataSourceUpdatesWithHeaders(),
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (firstSourceFactory, a => { actionable = a; return observer; }, CompositeEntryKind.FDv2),
+                    (secondSourceFactory, null, CompositeEntryKind.FDv2)
+                }, TestLogger);
+            await compositeSource.Start();
+
+            firstSourceSink.UpdateStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+            actionable.DisposeCurrent();
+            actionable.GoToNext();
+            await actionable.StartCurrent();
+            firstSourceSink.UpdateStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+
+            Assert.Equal(new List<(DataSourceState, bool)> { (DataSourceState.Valid, true) }, observer.Updates);
+
+            compositeSource.Dispose();
+        }
+
         private void WaitForStatus(CapturingDataSourceUpdatesWithHeaders sink, DataSourceState state,
             TimeSpan? timeout = null)
         {
@@ -612,6 +681,30 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         // Mock implementations
 
+        private class DetailsRecordingObserver : IDataSourceObserver
+        {
+            private readonly object _lock = new object();
+            private readonly List<(DataSourceState, bool)> _updates = new List<(DataSourceState, bool)>();
+
+            public List<(DataSourceState, bool)> Updates
+            {
+                get { lock (_lock) { return new List<(DataSourceState, bool)>(_updates); } }
+            }
+
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
+            {
+                lock (_lock)
+                {
+                    _updates.Add((newState, details.ResetThresholdMet));
+                }
+            }
+
+            public void Apply(ChangeSet<ItemDescriptor> changeSet)
+            {
+            }
+        }
+
         private class MockActionApplier : IDataSourceObserver
         {
             private readonly ICompositeSourceActionable _actionable;
@@ -623,7 +716,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _capturingUpdates = new CapturingDataSourceUpdatesWithHeaders();
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
             {
                 // Capture the status update
                 _capturingUpdates.UpdateStatus(newState, newError);
@@ -665,7 +759,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _capturingUpdates = new CapturingDataSourceUpdatesWithHeaders();
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
             {
                 // Capture the status update
                 _capturingUpdates.UpdateStatus(newState, newError);
@@ -757,7 +852,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _onActionTriggered = onActionTriggered;
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
             {
                 // Capture the status update
                 _capturingUpdates.UpdateStatus(newState, newError);

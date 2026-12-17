@@ -169,9 +169,21 @@ namespace LaunchDarkly.Sdk.Server
             return InitWithHeaders(allData, null);
         }
 
-        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError) =>
+            UpdateStatus(newState, newError, new StatusDetails());
+
+        // The details of every status update, in order, including the empty details of a plain update.
+        internal readonly ConcurrentQueue<StatusDetails> AllStatusDetails = new ConcurrentQueue<StatusDetails>();
+
+        void IDataSourceUpdatesV2.UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details) =>
+            UpdateStatus(newState, newError, details);
+
+        internal void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details)
         {
             var status = new DataSourceStatus() { State = newState, LastError = newError };
+            AllStatusDetails.Enqueue(details);
             StatusUpdates.Enqueue(status);
             _allStatusUpdates.Enqueue(status);
         }

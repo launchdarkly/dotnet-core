@@ -50,23 +50,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
-        public void NextWithAPredicateSkipsElementsAndWrapsAround()
-        {
-            var list = new SourcesList<string>(circular: true, initialList: new[] { "a", "b", "c" });
-            Assert.Equal("a", list.Next(e => e != "b"));
-            Assert.Equal("c", list.Next(e => e != "b"));
-            Assert.Equal("a", list.Next(e => e != "b"));
-
-            // When nothing matches, the head stays where it was.
-            Assert.Null(list.Next(e => false));
-            Assert.Equal("c", list.Next(e => e == "c"));
-
-            var notCircular = new SourcesList<string>(circular: false, initialList: new[] { "a", "b" });
-            Assert.Equal("b", notCircular.Next(e => e == "b"));
-            Assert.Null(notCircular.Next(e => e == "a"));
-        }
-
-        [Fact]
         public async Task ParkedEntryIsSkippedAndTheNextOneStartsAfterTheFailoverDelay()
         {
             var failoverDelay = TimeSpan.FromMilliseconds(100);
@@ -76,7 +59,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     (builds.Factory("a", DataSourceState.Off), ParkOnOff, CompositeEntryKind.FDv2),
                     (builds.Factory("b", DataSourceState.Valid), ParkOnOff, CompositeEntryKind.FDv2)
-                }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), failoverDelay));
+                }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), failoverDelay),
+                idleEntry: FDv2DataSource.CreateIdleEntry(TestLogger));
 
             _ = composite.Start();
             var b = await builds.WaitFor("b");
@@ -159,7 +143,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     (throwingFactory, a => { Interlocked.Increment(ref appliersCreated); return ParkOnOff(a); },
                         CompositeEntryKind.FDv2),
                     (builds.Factory("b", DataSourceState.Valid), ParkOnOff, CompositeEntryKind.FDv2)
-                }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(20)));
+                }, TestLogger, parkPolicy: MakePolicy(TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(20)),
+                idleEntry: FDv2DataSource.CreateIdleEntry(TestLogger));
 
             _ = composite.Start();
             await builds.WaitFor("b");

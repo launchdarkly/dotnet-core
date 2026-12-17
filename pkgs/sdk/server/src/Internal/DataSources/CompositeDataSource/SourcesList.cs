@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 {
@@ -7,60 +8,119 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
     /// Helper class for <see cref="CompositeSource"/> to manage iterating on data sources
     /// and removing them on the fly.
     /// </summary>
-    /// <typeparam name="T">the element type</typeparam>
-    internal sealed class SourcesList<T>
+    /// <remarks>
+    /// <para>
+    /// A list that is given a <see cref="ParkPolicy"/> can park an entry: the entry stays in the list, but
+    /// <see cref="Next"/> skips it until its park delay has passed. While every entry is parked,
+    /// <see cref="Next"/> returns the idle entry, which is not in the list.
+    /// </para>
+    /// <para>
+    /// The list is not thread-safe. The composite that owns it guards it with its own lock.
+    /// </para>
+    /// </remarks>
+    internal sealed class SourcesList
     {
-        private List<T> _list;
+        private List<CompositeEntry> _list;
         private readonly bool _circular;
         private int _pos;
 
+        // How entries are parked, or null if they never are.
+        private readonly ParkPolicy _parkPolicy;
+
+        // The entry that Next returns while every entry is parked. Null without a park policy.
+        private readonly CompositeEntry _idleEntry;
+
         /// <summary>
-        /// Creates a new <see cref="SourcesList{T}"/>.
+        /// Creates a new <see cref="SourcesList"/>.
         /// </summary>
         /// <param name="circular">whether to loop off the end of the list back to the start</param>
         /// <param name="initialList">optional initial contents</param>
-        public SourcesList(bool circular, IEnumerable<T> initialList = null)
+        /// <param name="parkPolicy">how to park entries, or null if entries are never parked</param>
+        /// <param name="idleEntry">the factories of the entry that <see cref="Next"/> returns while every
+        /// entry is parked; given if and only if a park policy is given</param>
+        public SourcesList(bool circular, IEnumerable<CompositeEntry> initialList = null,
+            ParkPolicy parkPolicy = null,
+            (SourceFactory Factory, ActionApplierFactory ActionApplierFactory)? idleEntry = null)
         {
-            _list = initialList == null ? new List<T>() : new List<T>(initialList);
+            if ((parkPolicy is null) != (idleEntry is null))
+            {
+                throw new ArgumentException("A park policy and an idle entry must be given together.");
+            }
+
+            _list = initialList == null ? new List<CompositeEntry>() : new List<CompositeEntry>(initialList);
             _circular = circular;
             _pos = 0;
+            _parkPolicy = parkPolicy;
+            _idleEntry = idleEntry.HasValue
+                ? new CompositeEntry(idleEntry.Value.Factory, idleEntry.Value.ActionApplierFactory)
+                : null;
         }
 
         /// <summary>
-        /// Returns the current head element and then advances the internal position.
-        /// If the list is empty or the position is past the end of the list, returns
-        /// <c>default(T)</c>.
+        /// Creates a new <see cref="SourcesList"/> with an entry for each tuple of factories.
         /// </summary>
-        /// <returns>the current head element, or <c>default(T)</c> if none</returns>
-        public T Next()
+        /// <param name="circular">whether to loop off the end of the list back to the start</param>
+        /// <param name="factoryTuples">the ordered source factories, action applier factories and entry kinds</param>
+        /// <param name="parkPolicy">how to park entries, or null if entries are never parked</param>
+        /// <param name="idleEntry">the factories of the entry that <see cref="Next"/> returns while every
+        /// entry is parked; given if and only if a park policy is given</param>
+        public SourcesList(bool circular,
+            IEnumerable<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                factoryTuples,
+            ParkPolicy parkPolicy = null,
+            (SourceFactory Factory, ActionApplierFactory ActionApplierFactory)? idleEntry = null)
+            : this(circular,
+                factoryTuples.Select(t => new CompositeEntry(t.Factory, t.ActionApplierFactory, t.Kind)),
+                parkPolicy, idleEntry)
         {
-            if (_list.Count <= 0 || _pos >= _list.Count)
-            {
-                return default(T);
-            }
-
-            var result = _list[_pos];
-
-            if (_circular)
-            {
-                _pos = (_pos + 1) % _list.Count;
-            }
-            else
-            {
-                _pos += 1;
-            }
-
-            return result;
         }
 
         /// <summary>
-        /// Returns the first element from the current head onward that matches the predicate, and moves the
-        /// head to just after it. A circular list wraps around to the start, so every element is considered
-        /// once. If no element matches, returns <c>default(T)</c> and leaves the head where it was.
+        /// Returns the entry to use next and moves the head to just after it.
         /// </summary>
-        /// <param name="eligible">the predicate an element must match to be returned</param>
-        /// <returns>the first matching element, or <c>default(T)</c> if none</returns>
-        public T Next(Predicate<T> eligible)
+        /// <remarks>
+        /// Without a park policy, that is the element at the head, or null if the list is empty or the head
+        /// is past the end. With a park policy, it is the first element from the head onward that is not
+        /// parked, wrapping around in a circular list. If every element that could be returned is parked, it
+        /// is the idle entry. It is null only when there is nothing to wait for.
+        /// </remarks>
+        /// <returns>the next entry, the idle entry, or null if there is none</returns>
+        public CompositeEntry Next()
+        {
+            if (_parkPolicy is null)
+            {
+                if (_list.Count <= 0 || _pos >= _list.Count)
+                {
+                    return null;
+                }
+
+                var result = _list[_pos];
+                if (_circular)
+                {
+                    _pos = (_pos + 1) % _list.Count;
+                }
+                else
+                {
+                    _pos += 1;
+                }
+
+                return result;
+            }
+
+            // The clock is read once, so that an entry cannot stop being parked between the two checks.
+            var now = _parkPolicy.Now;
+            var entry = NextEligible(now);
+            if (entry != null)
+            {
+                return entry;
+            }
+            return _list.Any(e => !IsEligible(e, now)) ? _idleEntry : null;
+        }
+
+        // Returns the first element from the head onward that is not parked, and moves the head to just after
+        // it. A circular list wraps around to the start, so every element is considered once. If there is
+        // none, returns null and leaves the head where it was.
+        private CompositeEntry NextEligible(TimeSpan now)
         {
             var count = _list.Count;
             for (var i = 0; i < count; i++)
@@ -76,30 +136,135 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 }
 
                 var candidate = _list[index];
-                if (eligible(candidate))
+                if (IsEligible(candidate, now))
                 {
                     _pos = _circular ? (index + 1) % count : index + 1;
                     return candidate;
                 }
             }
 
-            return default(T);
+            return null;
+        }
+
+        // Returns whether an entry is not parked. An entry whose park delay has passed stops being parked
+        // here, when that is first observed.
+        private static bool IsEligible(CompositeEntry entry, TimeSpan now)
+        {
+            if (entry.UnparkTime is null)
+            {
+                return true;
+            }
+            if (now < entry.UnparkTime.Value)
+            {
+                return false;
+            }
+
+            entry.UnparkTime = null;
+            return true;
         }
 
         /// <summary>
-        /// Gets the element at the given position, 0-indexed.
+        /// Returns whether <see cref="Park"/> would park the entry: the list has a park policy and the entry
+        /// is in the list. The idle entry and a removed entry cannot be parked.
         /// </summary>
-        public T this[int index] => _list[index];
+        public bool CanPark(CompositeEntry entry) =>
+            _parkPolicy != null && entry != null && _list.IndexOf(entry) >= 0;
+
+        /// <summary>
+        /// Parks an entry: <see cref="Next"/> skips it until its park delay has passed. Each park in a row
+        /// is longer than the last, until <see cref="ResetParkCount"/> is called for the entry.
+        /// </summary>
+        /// <param name="entry">the entry to park</param>
+        /// <returns>the park delay, or null if the entry cannot be parked</returns>
+        public TimeSpan? Park(CompositeEntry entry)
+        {
+            if (!CanPark(entry))
+            {
+                return null;
+            }
+
+            entry.ParkCount++;
+            var delay = _parkPolicy.ParkDelay(entry.ParkCount);
+            entry.UnparkTime = _parkPolicy.Now + delay;
+            return delay;
+        }
+
+        /// <summary>
+        /// Makes the next park of an entry the first in a row again. Does nothing for an entry that is not
+        /// in the list.
+        /// </summary>
+        public void ResetParkCount(CompositeEntry entry)
+        {
+            if (entry != null && _list.IndexOf(entry) >= 0)
+            {
+                entry.ParkCount = 0;
+            }
+        }
+
+        /// <summary>
+        /// Returns whether the list has an element other than the given one that is not parked.
+        /// </summary>
+        public bool HasOtherEligible(CompositeEntry current)
+        {
+            var now = _parkPolicy?.Now;
+            return _list.Any(e => e != current && (now is null || IsEligible(e, now.Value)));
+        }
+
+        /// <summary>
+        /// Returns whether an element before the given one in the list is not parked. Every element is
+        /// before an entry that is not in the list.
+        /// </summary>
+        public bool HasMorePreferredEligible(CompositeEntry current)
+        {
+            var currentIndex = current is null ? -1 : _list.IndexOf(current);
+            var end = currentIndex < 0 ? _list.Count : currentIndex;
+            var now = _parkPolicy?.Now;
+            for (var i = 0; i < end; i++)
+            {
+                if (now is null || IsEligible(_list[i], now.Value))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Returns how long it is until the first parked element may be used again, or null if no element is
+        /// parked. An element whose park delay has passed is not parked, even if that has not been observed
+        /// yet.
+        /// </summary>
+        public TimeSpan? TimeUntilEarliestUnpark()
+        {
+            if (_parkPolicy is null)
+            {
+                return null;
+            }
+
+            var now = _parkPolicy.Now;
+            TimeSpan? earliest = null;
+            foreach (var entry in _list)
+            {
+                var unparkTime = entry.UnparkTime;
+                if (unparkTime.HasValue && now < unparkTime.Value &&
+                    (earliest is null || unparkTime.Value < earliest.Value))
+                {
+                    earliest = unparkTime;
+                }
+            }
+
+            return earliest - now;
+        }
 
         /// <summary>
         /// Replaces all elements with the provided list and resets the position to the start.
         /// </summary>
         /// <param name="input">the new list contents</param>
-        public void Replace(IEnumerable<T> input)
+        public void Replace(IEnumerable<CompositeEntry> input)
         {
             if (input is null) throw new ArgumentNullException(nameof(input));
-
-            _list = new List<T>(input);
+            _list = new List<CompositeEntry>(input);
             _pos = 0;
         }
 
@@ -110,7 +275,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// </summary>
         /// <param name="element">the element to remove</param>
         /// <returns><c>true</c> if the element was removed</returns>
-        public bool Remove(T element)
+        public bool Remove(CompositeEntry element)
         {
             var index = _list.IndexOf(element);
             if (index < 0)
@@ -119,6 +284,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
 
             _list.RemoveAt(index);
+
             if (_list.Count > 0)
             {
                 // if removed item was before head, adjust head
@@ -145,7 +311,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// </summary>
         /// <param name="element">the element to locate</param>
         /// <returns>the zero-based index of the element, or -1 if not found</returns>
-        public int IndexOf(T element)
+        public int IndexOf(CompositeEntry element)
         {
             return _list.IndexOf(element);
         }
@@ -155,9 +321,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// continues to point at whichever element followed the previous head. Returns the number
         /// of elements removed.
         /// </summary>
-        public int RemoveAll(Predicate<T> match)
+        public int RemoveAll(Predicate<CompositeEntry> match)
         {
             if (match is null) return 0;
+
             // Walk back-to-front so a removal never shifts an unvisited index. Adjust _pos as we go
             // by mirroring SourcesList.Remove's "if removed index is before head, head moves left".
             var removed = 0;
@@ -171,6 +338,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                     _pos -= 1;
                 }
             }
+
             if (_list.Count == 0)
             {
                 _pos = 0;
@@ -179,6 +347,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             {
                 _pos = 0;
             }
+
             return removed;
         }
 

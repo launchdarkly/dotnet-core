@@ -66,7 +66,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// </summary>
         internal static (SourceFactory Factory, ActionApplierFactory ActionApplierFactory) CreateIdleEntry(
             Logger logger) =>
-            (sink => new IdlePlaceholder(),
+            (sink => new IdlePlaceholder(sink),
                 actionable => new ActionApplierGroup(actionable, logger,
                     group => new ActionApplierWaitForUnpark(group)));
 
@@ -88,8 +88,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         {
             if (timeUntilEarliestUnpark.HasValue)
             {
-                var minimum = ActionApplierWaitForUnpark.MinimumWait;
-                timer.Arm(timeUntilEarliestUnpark.Value > minimum ? timeUntilEarliestUnpark.Value : minimum);
+                timer.Arm(ActionApplierWaitForUnpark.WaitFor(timeUntilEarliestUnpark.Value));
             }
         }
 
@@ -387,9 +386,24 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             public ActionApplierWaitForUnpark(ActionApplierGroup group) : base(group)
             {
-                var wait = group.Actionable.TimeUntilEarliestUnpark() ?? TimeSpan.Zero;
-                var timer = group.CreateTimer(wait > MinimumWait ? wait : MinimumWait, OnWaitOver);
+                var timeUntilEarliestUnpark = group.Actionable.TimeUntilEarliestUnpark();
+                if (timeUntilEarliestUnpark.HasValue)
+                {
+                    group.Logger.Warn("{0}: every data source is backing off; the next attempt is in {1} seconds.",
+                        group.Actionable, (long)Math.Ceiling(timeUntilEarliestUnpark.Value.TotalSeconds));
+                }
+
+                var timer = group.CreateTimer(WaitFor(timeUntilEarliestUnpark ?? TimeSpan.Zero), OnWaitOver);
                 timer.Arm();
+            }
+
+            // The length of the timer for a wait. A timer counts whole milliseconds and drops the rest, so the
+            // wait is rounded up. Otherwise the timer could end just before the park does, and the wait would
+            // have to be repeated.
+            internal static TimeSpan WaitFor(TimeSpan wait)
+            {
+                var rounded = TimeSpan.FromMilliseconds(Math.Ceiling(wait.TotalMilliseconds));
+                return rounded > MinimumWait ? rounded : MinimumWait;
             }
 
             private void OnWaitOver()

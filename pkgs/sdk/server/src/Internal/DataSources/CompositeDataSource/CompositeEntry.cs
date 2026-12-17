@@ -13,6 +13,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
     /// </remarks>
     internal sealed class CompositeEntry
     {
+        /// <summary>
+        /// Creates an entry of a list.
+        /// </summary>
         public CompositeEntry(SourceFactory factory, ActionApplierFactory actionApplierFactory,
             CompositeEntryKind kind)
         {
@@ -21,11 +24,23 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Kind = kind;
         }
 
+        /// <summary>
+        /// Creates an idle entry. It is not in a list, so it has no kind.
+        /// </summary>
+        public CompositeEntry(SourceFactory factory, ActionApplierFactory actionApplierFactory)
+        {
+            Factory = factory;
+            ActionApplierFactory = actionApplierFactory;
+        }
+
         public SourceFactory Factory { get; }
 
         public ActionApplierFactory ActionApplierFactory { get; }
 
-        public CompositeEntryKind Kind { get; }
+        /// <summary>
+        /// The kind of the entry, or null for an idle entry.
+        /// </summary>
+        public CompositeEntryKind? Kind { get; }
 
         /// <summary>
         /// The number of times the entry has been parked since the count was last reset.

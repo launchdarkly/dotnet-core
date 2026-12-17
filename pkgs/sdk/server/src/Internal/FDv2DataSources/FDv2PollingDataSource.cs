@@ -263,11 +263,21 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // This is different from a streaming data source, which will need to re-start to get an initial
             // payload.
             if (!transactionalDataSourceUpdates.Apply(dataStoreChangeSet)) return;
-            
+
             // Only mark as initialized after successfully applying a changeset
-            if (_initialized.GetAndSet(true)) return;
-            _initTask.TrySetResult(true);
-            _log.Info("First polling request successful");
+            if (!_initialized.GetAndSet(true))
+            {
+                _initTask.TrySetResult(true);
+                _log.Info("First polling request successful");
+            }
+
+            // A poll that applied data is valid, as a not-modified poll is. The action appliers act on this
+            // status; for example, it is what lets a polling fallback recover to the primary synchronizer. With
+            // the FDv1 fallback directive the source shuts down instead, as the streaming source does.
+            if (!fdv1Fallback)
+            {
+                _dataSourceUpdates.UpdateStatus(DataSourceState.Valid, null);
+            }
         }
 
         void IDisposable.Dispose()

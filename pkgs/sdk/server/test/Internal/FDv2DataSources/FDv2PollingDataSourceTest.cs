@@ -651,6 +651,50 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
+        public void ResponseThatFailsPartWayDoesNotCountTowardTheResetThreshold()
+        {
+            var callCount = 0;
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() =>
+                {
+                    callCount++;
+                    switch (callCount)
+                    {
+                        case 1:
+                        case 3:
+                            return CreatePollingResponse(
+                                CreateServerIntentEvent("xfer-full", "p1", 1),
+                                CreatePayloadTransferredEvent("(p:p1:1)", 1));
+                        case 2:
+                            // One object cannot be read, and the payload around it is well formed.
+                            return CreatePollingResponse(
+                                CreateServerIntentEvent("xfer-full", "p1", 1),
+                                CreateMalformedPutObjectEvent(),
+                                CreatePayloadTransferredEvent("(p:p1:1)", 1));
+                        default:
+                            throw new UnsuccessfulResponseException(503);
+                    }
+                });
+
+            using (var dataSource = MakeDataSource())
+            {
+                _ = dataSource.Start();
+                var statuses = _updateSink.WaitForStatusUpdates(4, TimeSpan.FromSeconds(5));
+
+                // The second poll is a failure only, so the third poll is the first success in a row again.
+                Assert.Equal(
+                    new[]
+                    {
+                        DataSourceState.Valid, DataSourceState.Interrupted, DataSourceState.Valid,
+                        DataSourceState.Interrupted
+                    },
+                    statuses.Take(4).Select(s => s.State).ToArray());
+                Assert.Equal(new[] { false, false, false, false },
+                    _updateSink.AllStatusDetails.ToArray().Take(4).Select(d => d.ResetThresholdMet).ToArray());
+            }
+        }
+
+        [Fact]
         public async Task PollThatAppliesDataReportsValid()
         {
             _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
@@ -877,6 +921,170 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
                 // Data source should remain initialized
                 Assert.True(dataSource.Initialized);
+            }
+        }
+
+        private const string SimpleFlagJson = @"{
+            ""key"": ""test-flag"",
+            ""on"": true,
+            ""version"": 1,
+            ""variations"": [""a""],
+            ""fallthrough"": {""variation"": 0},
+            ""salt"": ""salt""
+        }";
+
+        private static FDv2Event CreateMalformedPutObjectEvent() =>
+            new FDv2Event(FDv2EventTypes.PutObject,
+                JsonDocument.Parse(@"{""missing"":""required fields""}").RootElement);
+
+        // Starts a source that polls once, with the given response, and returns the task from Start.
+        private Task<bool> StartWithSingleResponse(FDv2PollingDataSource dataSource, params FDv2Event[] events)
+        {
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() => CreatePollingResponse(events));
+            return dataSource.Start();
+        }
+
+        // Expects the single outcome of a failed response: one interrupted status, and no data.
+        private void ExpectResponseRejected(DataSourceStatus.ErrorKind expectedKind)
+        {
+            var status = _updateSink.StatusUpdates.ExpectValue();
+            Assert.Equal(DataSourceState.Interrupted, status.State);
+            Assert.NotNull(status.LastError);
+            Assert.Equal(expectedKind, status.LastError.Value.Kind);
+            Assert.True(status.LastError.Value.Recoverable);
+            _updateSink.Applies.ExpectNoValue();
+            _updateSink.StatusUpdates.ExpectNoValue();
+        }
+
+        [Fact]
+        public void MalformedEventRejectsTheWholeResponse()
+        {
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                // The second object cannot be read. The first one and the end of the payload are well formed.
+                var startTask = StartWithSingleResponse(dataSource,
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePutObjectEvent("flag", "test-flag", 1, SimpleFlagJson),
+                    CreateMalformedPutObjectEvent(),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1));
+
+                // Nothing from the response is applied, and it is reported as invalid once.
+                ExpectResponseRejected(DataSourceStatus.ErrorKind.InvalidData);
+                Assert.False(dataSource.Initialized);
+                Assert.False(startTask.IsCompleted);
+            }
+        }
+
+        [Fact]
+        public void PayloadTransferredWithoutServerIntentRejectsTheWholeResponse()
+        {
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                // The response opens with the end of a payload that was never started, then holds a whole one.
+                StartWithSingleResponse(dataSource,
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1),
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePutObjectEvent("flag", "test-flag", 1, SimpleFlagJson),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1));
+
+                ExpectResponseRejected(DataSourceStatus.ErrorKind.Unknown);
+                Assert.False(dataSource.Initialized);
+            }
+        }
+
+        [Fact]
+        public void ErrorEventRejectsTheWholeResponse()
+        {
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                // The service reports an error part way through the payload, and the payload then ends normally.
+                StartWithSingleResponse(dataSource,
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePutObjectEvent("flag", "test-flag", 1, SimpleFlagJson),
+                    CreateErrorEvent("p1", "test error reason"),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1));
+
+                ExpectResponseRejected(DataSourceStatus.ErrorKind.Unknown);
+                Assert.False(dataSource.Initialized);
+            }
+        }
+
+        [Fact]
+        public void ResponseThatEndsBeforeThePayloadIsTransferredIsRejected()
+        {
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                StartWithSingleResponse(dataSource,
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePutObjectEvent("flag", "test-flag", 1, SimpleFlagJson));
+
+                ExpectResponseRejected(DataSourceStatus.ErrorKind.InvalidData);
+                Assert.False(dataSource.Initialized);
+            }
+        }
+
+        [Fact]
+        public async Task OnlyTheFirstPayloadOfAResponseIsApplied()
+        {
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                // The response holds a whole payload, then a second one.
+                await StartWithSingleResponse(dataSource,
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePutObjectEvent("flag", "test-flag", 1, SimpleFlagJson),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1),
+                    CreatePutObjectEvent("flag", "other-flag", 2, SimpleFlagJson),
+                    CreatePayloadTransferredEvent("(p:p1:2)", 2));
+
+                // The first payload is applied and reported, and the rest of the response is not read.
+                var changeSet = _updateSink.Applies.ExpectValue();
+                Assert.Equal(ChangeSetType.Full, changeSet.Type);
+                Assert.Equal(1, changeSet.Selector.Version);
+                Assert.Equal(DataSourceState.Valid, _updateSink.StatusUpdates.ExpectValue().State);
+                _updateSink.Applies.ExpectNoValue();
+                _updateSink.StatusUpdates.ExpectNoValue();
+            }
+        }
+
+        [Fact]
+        public void PollWhoseDataCannotBeAppliedReportsNoStatus()
+        {
+            _updateSink.AppliesShouldFail = 1;
+
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                var startTask = StartWithSingleResponse(dataSource,
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1));
+
+                // The sink reports its own failure. The source does not report the poll as valid.
+                _updateSink.Applies.ExpectValue();
+                _updateSink.StatusUpdates.ExpectNoValue();
+                Assert.False(dataSource.Initialized);
+                Assert.False(startTask.IsCompleted);
+            }
+        }
+
+        [Fact]
+        public async Task UnknownEventTypeAndGoodbyeDoNotEndTheResponse()
+        {
+            var unknownEvent = new FDv2Event("some-future-event", JsonDocument.Parse("{}").RootElement);
+
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                await StartWithSingleResponse(dataSource,
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    unknownEvent,
+                    CreateGoodbyeEvent("server shutting down"),
+                    CreatePutObjectEvent("flag", "test-flag", 1, SimpleFlagJson),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1));
+
+                // Both events are logged and skipped, and the payload around them is applied.
+                var changeSet = _updateSink.Applies.ExpectValue();
+                Assert.Equal(ChangeSetType.Full, changeSet.Type);
+                Assert.Equal(DataSourceState.Valid, _updateSink.StatusUpdates.ExpectValue().State);
+                _updateSink.StatusUpdates.ExpectNoValue();
             }
         }
 

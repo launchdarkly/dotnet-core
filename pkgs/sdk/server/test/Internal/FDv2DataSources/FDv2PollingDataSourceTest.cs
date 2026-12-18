@@ -381,7 +381,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.Equal(DataSourceState.Off, status.State);
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 Assert.False(dataSource.Initialized);
             }
@@ -616,6 +616,81 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
                 var changeSet = _updateSink.Applies.ExpectValue();
                 Assert.Equal(ChangeSetType.Full, changeSet.Type);
+            }
+        }
+
+        [Fact]
+        public async Task SecondSuccessfulPollInARowReportsTheResetThreshold()
+        {
+            var callCount = 0;
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() =>
+                {
+                    callCount++;
+                    if (callCount == 2)
+                    {
+                        throw new UnsuccessfulResponseException(503);
+                    }
+                    // A not-modified response, which counts as a successful poll.
+                    return null;
+                });
+
+            using (var dataSource = MakeDataSource())
+            {
+                _ = dataSource.Start();
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (_updateSink.AllStatusDetails.Count < 4 && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(10);
+                }
+            }
+
+            // A success, then a failure, which starts the count again, then two successes in a row.
+            Assert.Equal(new[] { false, false, false, true },
+                _updateSink.AllStatusDetails.ToArray().Take(4).Select(d => d.ResetThresholdMet).ToArray());
+        }
+
+        [Fact]
+        public void ResponseThatFailsPartWayDoesNotCountTowardTheResetThreshold()
+        {
+            var callCount = 0;
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() =>
+                {
+                    callCount++;
+                    switch (callCount)
+                    {
+                        case 1:
+                        case 3:
+                            return CreatePollingResponse(
+                                CreateServerIntentEvent("xfer-full", "p1", 1),
+                                CreatePayloadTransferredEvent("(p:p1:1)", 1));
+                        case 2:
+                            // One object cannot be read, and the payload around it is well formed.
+                            return CreatePollingResponse(
+                                CreateServerIntentEvent("xfer-full", "p1", 1),
+                                CreateMalformedPutObjectEvent(),
+                                CreatePayloadTransferredEvent("(p:p1:1)", 1));
+                        default:
+                            throw new UnsuccessfulResponseException(503);
+                    }
+                });
+
+            using (var dataSource = MakeDataSource())
+            {
+                _ = dataSource.Start();
+                var statuses = _updateSink.WaitForStatusUpdates(4, TimeSpan.FromSeconds(5));
+
+                // The second poll is a failure only, so the third poll is the first success in a row again.
+                Assert.Equal(
+                    new[]
+                    {
+                        DataSourceState.Valid, DataSourceState.Interrupted, DataSourceState.Valid,
+                        DataSourceState.Interrupted
+                    },
+                    statuses.Take(4).Select(s => s.State).ToArray());
+                Assert.Equal(new[] { false, false, false, false },
+                    _updateSink.AllStatusDetails.ToArray().Take(4).Select(d => d.ResetThresholdMet).ToArray());
             }
         }
 
@@ -1116,7 +1191,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                     Assert.Equal(401, status.LastError.Value.StatusCode);
                     Assert.True(status.LastError.Value.FDv1Fallback, "FDv1Fallback should be true when fallback header is present");
-                    Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                    Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                     Assert.False(dataSource.Initialized);
                 }
@@ -1205,7 +1280,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                     Assert.Equal(401, status.LastError.Value.StatusCode);
                     Assert.False(status.LastError.Value.FDv1Fallback, "FDv1Fallback should be false when fallback header value is false");
-                    Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                    Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                     Assert.False(dataSource.Initialized);
                 }
@@ -1282,7 +1357,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
-        public async Task UnrecoverableHttpError403ReportsOffStatusWithRecoverableFalse()
+        public async Task UnrecoverableHttpError403ReportsOffStatusThatIsRecoverable()
         {
             _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
                 .ThrowsAsync(new UnsuccessfulResponseException(403));
@@ -1299,14 +1374,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(403, status.LastError.Value.StatusCode);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 Assert.False(dataSource.Initialized);
             }
         }
 
         [Fact]
-        public async Task UnrecoverableHttpError401ReportsOffStatusWithRecoverableFalse()
+        public async Task UnrecoverableHttpError401ReportsOffStatusThatIsRecoverable()
         {
             _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
                 .ThrowsAsync(new UnsuccessfulResponseException(401));
@@ -1323,14 +1398,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(401, status.LastError.Value.StatusCode);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
 
                 Assert.False(dataSource.Initialized);
             }
         }
 
         [Fact]
-        public async Task UnrecoverableHttpErrorAfterInitializationReportsOffStatusWithRecoverableFalse()
+        public async Task UnrecoverableHttpErrorAfterInitializationReportsOffStatusThatIsRecoverable()
         {
             var callCount = 0;
             _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
@@ -1371,7 +1446,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Assert.NotNull(status.LastError);
                 Assert.Equal(DataSourceStatus.ErrorKind.ErrorResponse, status.LastError.Value.Kind);
                 Assert.Equal(403, status.LastError.Value.StatusCode);
-                Assert.False(status.LastError.Value.Recoverable, "Recoverable should be false for unrecoverable errors");
+                Assert.True(status.LastError.Value.Recoverable, "an unexpected failure is retried by the data system, so it is recoverable");
             }
         }
     }

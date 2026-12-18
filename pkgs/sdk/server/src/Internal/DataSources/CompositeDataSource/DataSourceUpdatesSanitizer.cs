@@ -78,6 +78,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
         }
 
+        // The details are for the action appliers of the composite, which see them before this sanitizer
+        // does, so they are not passed on.
+        public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details) =>
+            UpdateStatus(newState, newError);
+
         public bool Apply(ChangeSet<ItemDescriptor> changeSet)
         {
             return _inner.Apply(changeSet);

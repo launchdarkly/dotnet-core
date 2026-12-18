@@ -1354,7 +1354,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var mockActionable = new MockCompositeSourceActionable();
 
             // Create the action applier with test-friendly timeouts
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable,
                 TestLogger,
                 fallbackTimeout,
@@ -1381,7 +1381,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             // Test 2: Valid state should trigger recovery after timeout (when not at first)
             // Each activation of a source gets a new applier, and an applier does not act after it moves the
             // composite, so each case uses a new applier.
-            applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, fallbackTimeout, recoveryTimeout);
             mockActionable.SetIsAtFirst(false);
             applier.UpdateStatus(DataSourceState.Valid, null);
@@ -1400,7 +1400,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             mockActionable.Reset();
 
             // Test 3: Valid state when IsAtFirst() returns true should NOT trigger recovery
-            applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, fallbackTimeout, recoveryTimeout);
             mockActionable.SetIsAtFirst(true);
             applier.UpdateStatus(DataSourceState.Valid, null);
@@ -1428,9 +1428,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             Assert.True(mock.CallSequence.Contains(call), "timed out waiting for " + call);
         }
 
-        private FDv2DataSource.ActionApplierTimedFallbackAndRecovery MakeApplierWithStartupFallback(
+        private FDv2DataSource.ActionApplierGroup MakeApplierWithStartupFallback(
             MockCompositeSourceActionable actionable, Func<bool> hasDataBeenApplied, TimeSpan startupFallbackTimeout) =>
-            new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            FDv2DataSource.CreateSynchronizerApplierGroup(
                 actionable,
                 TestLogger,
                 TimeSpan.FromHours(1),
@@ -1492,7 +1492,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
-        public async Task StartupFallbackDoesNotFallBackAgainAfterTheSourceIsOff()
+        public async Task StartupFallbackDoesNotFallBackAfterTheSourceIsOff()
         {
             var mockActionable = new MockCompositeSourceActionable();
             var applier = MakeApplierWithStartupFallback(mockActionable, () => false, TimeSpan.FromMilliseconds(100));
@@ -1501,7 +1501,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             await Task.Delay(TimeSpan.FromMilliseconds(300));
 
-            Assert.Equal(1, mockActionable.GoToNextCallCount);
+            // The source is parked, and the startup fallback does not move the composite again.
+            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
         }
 
         [Fact]
@@ -1539,6 +1541,32 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
+        public async Task StartupFallbackWithOnlyParkedSourcesKeepsTheSourceUntilAParkEnds()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetHasOtherSource(false);
+            mockActionable.SetTimeUntilEarliestUnpark(TimeSpan.FromMilliseconds(50));
+            MakeApplierWithStartupFallback(mockActionable, () => false, TimeSpan.FromMilliseconds(20));
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (mockActionable.HasOtherSourceCallCount < 2 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            // The startup timeout passed, and was checked again when a park was due to end, but the only usable
+            // source was not restarted.
+            Assert.True(mockActionable.HasOtherSourceCallCount >= 2);
+            Assert.Empty(mockActionable.CallSequence);
+
+            // Once the park has ended, the next check falls back to that source.
+            mockActionable.SetHasOtherSource(true);
+            await WaitForCall(mockActionable, "StartCurrent");
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Fact]
         public async Task ApplierIgnoresStatusesFromItsSourceAfterTheStartupFallback()
         {
             var mockActionable = new MockCompositeSourceActionable();
@@ -1554,16 +1582,117 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         }
 
         [Fact]
-        public void ApplierIgnoresStatusesFromItsSourceAfterItFallsBackOnOff()
+        public void ApplierIgnoresStatusesFromItsSourceAfterItParksOnOff()
         {
             var mockActionable = new MockCompositeSourceActionable();
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, TimeSpan.FromHours(1), TimeSpan.FromHours(1));
 
             applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(503, true));
             applier.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, false));
 
+            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Theory]
+        [InlineData(401)]
+        [InlineData(403)]
+        [InlineData(405)]
+        public void InterruptedWithAnUnexpectedHttpErrorParksTheSource(int status)
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
+                mockActionable, TestLogger, TimeSpan.FromMilliseconds(20), TimeSpan.FromHours(1));
+
+            applier.UpdateStatus(DataSourceState.Interrupted, DataSourceStatus.ErrorInfo.FromHttpError(status, true));
+
+            Assert.Equal(new List<string> { "ParkCurrent", "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Theory]
+        [InlineData(400)]
+        [InlineData(429)]
+        [InlineData(503)]
+        public void InterruptedWithANormalHttpErrorDoesNotParkTheSource(int status)
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
+                mockActionable, TestLogger, TimeSpan.FromHours(1), TimeSpan.FromHours(1));
+
+            applier.UpdateStatus(DataSourceState.Interrupted, DataSourceStatus.ErrorInfo.FromHttpError(status, true));
+
+            Assert.Empty(mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task InterruptedFallbackWithOnlyParkedSourcesKeepsTheSourceUntilAParkEnds()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetHasOtherSource(false);
+            mockActionable.SetTimeUntilEarliestUnpark(TimeSpan.FromMilliseconds(50));
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
+                TimeSpan.FromMilliseconds(50), TimeSpan.FromHours(1));
+
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (mockActionable.HasOtherSourceCallCount < 2 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            // The timeout passed, and was checked again when a park was due to end, but the only usable source
+            // was not restarted.
+            Assert.True(mockActionable.HasOtherSourceCallCount >= 2);
+            Assert.Empty(mockActionable.CallSequence);
+
+            // Once the park has ended, the next check falls back to that source.
+            mockActionable.SetHasOtherSource(true);
+            await WaitForCall(mockActionable, "StartCurrent");
             Assert.Equal(new List<string> { "DisposeCurrent", "GoToNext", "StartCurrent" },
+                mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task InterruptedFallbackWithNoOtherSourceAndNothingParkedIsNotCheckedAgain()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetHasOtherSource(false);
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
+                TimeSpan.FromMilliseconds(20), TimeSpan.FromHours(1));
+
+            applier.UpdateStatus(DataSourceState.Interrupted, null);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (mockActionable.HasOtherSourceCallCount == 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(300));
+
+            // No park is due to end, so no other source can become usable, and nothing is scheduled.
+            Assert.Equal(1, mockActionable.HasOtherSourceCallCount);
+            Assert.Empty(mockActionable.CallSequence);
+        }
+
+        [Fact]
+        public async Task RecoveryWaitsForAMorePreferredSourceToBeUsable()
+        {
+            var mockActionable = new MockCompositeSourceActionable();
+            mockActionable.SetIsAtFirst(false);
+            mockActionable.SetHasMorePreferredEligible(false);
+            mockActionable.SetTimeUntilEarliestUnpark(TimeSpan.FromMilliseconds(50));
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
+                TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(50));
+
+            applier.UpdateStatus(DataSourceState.Valid, null);
+            await Task.Delay(TimeSpan.FromMilliseconds(200));
+            Assert.Empty(mockActionable.CallSequence);
+
+            // The more preferred source's park ends, and the check made at that time recovers to it.
+            mockActionable.SetHasMorePreferredEligible(true);
+            await WaitForCall(mockActionable, "StartCurrent");
+            Assert.Equal(new List<string> { "DisposeCurrent", "GoToFirst", "StartCurrent" },
                 mockActionable.CallSequence);
         }
 
@@ -1571,7 +1700,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         public async Task ApplierIgnoresStatusesFromItsSourceAfterTheInterruptedFallback()
         {
             var mockActionable = new MockCompositeSourceActionable();
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, TimeSpan.FromMilliseconds(20), TimeSpan.FromHours(1));
 
             applier.UpdateStatus(DataSourceState.Interrupted, null);
@@ -1587,7 +1716,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         {
             var mockActionable = new MockCompositeSourceActionable();
             mockActionable.SetIsAtFirst(false);
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(
                 mockActionable, TestLogger, TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(20));
 
             applier.UpdateStatus(DataSourceState.Valid, null);
@@ -1606,7 +1735,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         {
             var mockActionable = new MockCompositeSourceActionable();
             mockActionable.SetIsAtFirst(false);
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(mockActionable, TestLogger,
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
                 TimeSpan.FromMilliseconds(interruptedFallbackMs), TimeSpan.FromMilliseconds(validRecoveryMs));
 
             // The condition of the first status has the shorter timeout. The move shows which condition was met.
@@ -1624,7 +1753,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var mockActionable = new MockCompositeSourceActionable();
             // The startup timeout is later than the deadline of the first interruption, and earlier than a
             // deadline counted from the second interruption.
-            var applier = new FDv2DataSource.ActionApplierTimedFallbackAndRecovery(mockActionable, TestLogger,
+            var applier = FDv2DataSource.CreateSynchronizerApplierGroup(mockActionable, TestLogger,
                 TimeSpan.FromMilliseconds(300), TimeSpan.FromHours(1), () => false, TimeSpan.FromMilliseconds(500));
 
             applier.UpdateStatus(DataSourceState.Interrupted, null);
@@ -1646,6 +1775,158 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             var completed = await Task.WhenAny(startTask, Task.Delay(TimeSpan.FromSeconds(5)));
             Assert.True(completed == startTask, "timed out waiting for the data source to start");
             return await startTask;
+        }
+
+        private static FDv2DataSource.Timings ShortParkingTimings() => new FDv2DataSource.Timings
+        {
+            StartupFallbackTimeout = TimeSpan.FromSeconds(10),
+            InterruptedFallbackTimeout = TimeSpan.FromHours(1),
+            ValidRecoveryTimeout = TimeSpan.FromMilliseconds(300),
+            ParkPolicy = new ParkPolicy(TimeSpan.FromMilliseconds(400), TimeSpan.FromHours(1),
+                TimeSpan.FromMilliseconds(20), jitter: delay => delay)
+        };
+
+        // A factory whose data sources report a 401 on their first start, and apply data after that.
+        private static SourceFactory FailsOnceWith401(Action onBuild)
+        {
+            var builds = 0;
+            return updatesSink =>
+            {
+                onBuild();
+                var failing = Interlocked.Increment(ref builds) == 1;
+                return new MockDataSourceWithInit(() =>
+                {
+                    if (failing)
+                    {
+                        updatesSink.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, true));
+                    }
+                    else
+                    {
+                        updatesSink.Apply(EmptyFullChangeSet());
+                        updatesSink.UpdateStatus(DataSourceState.Valid, null);
+                    }
+                    return Task.CompletedTask;
+                });
+            };
+        }
+
+        [Fact]
+        public async Task ParkedPrimarySynchronizerIsUsedAgainAfterItsParkAndTheRecoveryCondition()
+        {
+            var primaryBuilds = 0;
+            var secondaryBuilds = 0;
+            SourceFactory secondary = updatesSink =>
+            {
+                Interlocked.Increment(ref secondaryBuilds);
+                return new MockDataSourceWithInit(() =>
+                {
+                    updatesSink.Apply(EmptyFullChangeSet());
+                    updatesSink.UpdateStatus(DataSourceState.Valid, null);
+                    return Task.CompletedTask;
+                });
+            };
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory>(),
+                new List<SourceFactory> { FailsOnceWith401(() => Interlocked.Increment(ref primaryBuilds)), secondary },
+                new List<SourceFactory>(), TestLogger, timings: ShortParkingTimings());
+
+            // The primary is parked after its 401, and the secondary provides data.
+            Assert.True(await StartWithTimeout(dataSource));
+            Assert.Equal(1, Volatile.Read(ref secondaryBuilds));
+
+            // Once the primary's park has ended and the secondary has been valid for the recovery timeout, the
+            // primary is used again.
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (Volatile.Read(ref primaryBuilds) < 2 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            Assert.Equal(2, Volatile.Read(ref primaryBuilds));
+            dataSource.Dispose();
+        }
+
+        [Fact]
+        public async Task OnlySynchronizerIsRetriedAfterItsPark()
+        {
+            var builds = 0;
+            var buildTimes = new List<DateTime>();
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory>(),
+                new List<SourceFactory>
+                {
+                    FailsOnceWith401(() =>
+                    {
+                        Interlocked.Increment(ref builds);
+                        lock (buildTimes) { buildTimes.Add(DateTime.UtcNow); }
+                    })
+                },
+                new List<SourceFactory>(), TestLogger, timings: ShortParkingTimings());
+
+            // The data source does not give up after the 401: the synchronizer is tried again after its park,
+            // and then provides data.
+            Assert.True(await StartWithTimeout(dataSource));
+            Assert.Equal(2, Volatile.Read(ref builds));
+            lock (buildTimes)
+            {
+                Assert.True(buildTimes[1] - buildTimes[0] >= TimeSpan.FromMilliseconds(350),
+                    "the synchronizer was tried again before its park ended");
+            }
+            dataSource.Dispose();
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(false, 2)]
+        public async Task ReportedResetMakesTheNextParkTheFirstInARowAgain(bool reportsReset, int secondParkSeconds)
+        {
+            // The first data source built fails with a 401. Each one after that provides data, may report
+            // that its reset threshold is met, and then fails with a 401.
+            var builds = 0;
+            SourceFactory factory = updatesSink =>
+            {
+                var build = Interlocked.Increment(ref builds);
+                return new MockDataSourceWithInit(() =>
+                {
+                    if (build > 1)
+                    {
+                        updatesSink.Apply(EmptyFullChangeSet());
+                        updatesSink.UpdateStatus(DataSourceState.Valid, null,
+                            new StatusDetails { ResetThresholdMet = reportsReset });
+                    }
+                    updatesSink.UpdateStatus(DataSourceState.Off, DataSourceStatus.ErrorInfo.FromHttpError(401, true));
+                    return Task.CompletedTask;
+                });
+            };
+            var timings = new FDv2DataSource.Timings
+            {
+                InterruptedFallbackTimeout = TimeSpan.FromHours(1),
+                ValidRecoveryTimeout = TimeSpan.FromHours(1),
+                ParkPolicy = new ParkPolicy(TimeSpan.FromSeconds(1), TimeSpan.FromHours(1),
+                    TimeSpan.FromMilliseconds(20), jitter: delay => delay)
+            };
+            var dataSource = FDv2DataSource.CreateFDv2DataSource(new CapturingDataSourceUpdatesWithHeaders(),
+                new List<SourceFactory>(), new List<SourceFactory> { factory }, new List<SourceFactory>(),
+                TestLogger, timings: timings);
+
+            _ = dataSource.Start();
+
+            List<string> ParkWarnings() => LogCapture.GetMessages()
+                .Where(m => m.Level == LogLevel.Warn && m.Text.Contains("is backing off for"))
+                .Select(m => m.Text).ToList();
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (ParkWarnings().Count < 2 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20);
+            }
+            var warnings = ParkWarnings();
+            dataSource.Dispose();
+
+            // The first park is the initial delay. The second is the initial delay again only if the data
+            // source reported its reset threshold in between; otherwise it is twice as long.
+            Assert.True(warnings.Count >= 2, "the data source was not parked twice");
+            Assert.Contains("is backing off for 1 seconds", warnings[0]);
+            Assert.Contains("is backing off for " + secondParkSeconds + " seconds", warnings[1]);
         }
 
         [Fact]
@@ -1811,6 +2092,48 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 {
                     _lastBlockAllPredicate = kindMatches;
                     _calls.Add(nameof(BlockAll));
+                }
+            }
+
+            public void ParkCurrent(DataSourceStatus.ErrorInfo? error) => Record(nameof(ParkCurrent));
+
+            public void ResetCurrentParkCount() => Record(nameof(ResetCurrentParkCount));
+
+            private bool? _hasMorePreferredEligible;
+
+            // Unless set, a more preferred source is usable whenever the current one is not first.
+            public bool HasMorePreferredEligible()
+            {
+                lock (_lock)
+                {
+                    return _hasMorePreferredEligible ?? !_isAtFirst;
+                }
+            }
+
+            public void SetHasMorePreferredEligible(bool value)
+            {
+                lock (_lock)
+                {
+                    _hasMorePreferredEligible = value;
+                }
+            }
+
+            private TimeSpan? _timeUntilEarliestUnpark;
+
+            // Unless set, no source is parked.
+            public TimeSpan? TimeUntilEarliestUnpark()
+            {
+                lock (_lock)
+                {
+                    return _timeUntilEarliestUnpark;
+                }
+            }
+
+            public void SetTimeUntilEarliestUnpark(TimeSpan? value)
+            {
+                lock (_lock)
+                {
+                    _timeUntilEarliestUnpark = value;
                 }
             }
 
@@ -2556,7 +2879,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             public int UpdateStatusCallCount { get; private set; }
             public int ApplyCallCount { get; private set; }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
                 => UpdateStatusCallCount++;
 
             public void Apply(ChangeSet<ItemDescriptor> changeSet) => ApplyCallCount++;

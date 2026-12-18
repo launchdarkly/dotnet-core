@@ -16,8 +16,25 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
     internal static partial class FDv2DataSource
     {
         /// <summary>
+        /// The timings of an FDv2 data source. The defaults are the ones the SDK uses; tests shorten them.
+        /// </summary>
+        internal sealed class Timings
+        {
+            public TimeSpan StartupFallbackTimeout { get; set; } = DefaultStartupFallbackTimeout;
+            public TimeSpan InterruptedFallbackTimeout { get; set; } = DefaultInterruptedFallbackTimeout;
+            public TimeSpan ValidRecoveryTimeout { get; set; } = DefaultValidRecoveryTimeout;
+            public ParkPolicy ParkPolicy { get; set; } = ParkPolicy.Default;
+        }
+
+        /// <summary>
         /// Creates a new FDv2 data source.
         /// </summary>
+        /// <remarks>
+        /// A synchronizer that fails in a way that retrying will not fix, such as with an HTTP 401, is parked:
+        /// it is not used again until its park delay has passed. That applies to the FDv2 synchronizers and to
+        /// the FDv1 fallback synchronizer, each within its own list. While every synchronizer in a list is
+        /// parked, that list waits for the first one to become usable again.
+        /// </remarks>
         /// <param name="updatesSink">the sink that receives updates from the active source</param>
         /// <param name="initializers">List of data source factories used for initialization</param>
         /// <param name="synchronizers">List of data source factories used for synchronization</param>
@@ -25,7 +42,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         /// <param name="logger">the logger instance to use</param>
         /// <param name="startupFallbackTimeout">how long a synchronizer may go without providing data, before any
         /// data has been applied, before the data source falls back to the next synchronizer; null for the
-        /// default of 10 seconds</param>
+        /// timing in <paramref name="timings"/></param>
+        /// <param name="timings">the timings to use; null for the defaults</param>
         /// <returns>a new data source instance</returns>
         public static IDataSource CreateFDv2DataSource(
             IDataSourceUpdatesV2 updatesSink,
@@ -33,11 +51,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             IList<SourceFactory> synchronizers,
             IList<SourceFactory> fdv1Synchronizers,
             Logger logger,
-            TimeSpan? startupFallbackTimeout = null)
+            TimeSpan? startupFallbackTimeout = null,
+            Timings timings = null)
         {
             var sublogger = logger.SubLogger(LogNames.FDv2DataSourceSubLog);
+            timings = timings ?? new Timings();
+            var idleEntryFactory = CreateIdleEntryFactory(sublogger);
 
-            // The flow-control appliers (fast-fallback, blacklist, timed-fallback-and-recovery)
+            // The flow-control appliers (fast-fallback, blacklist, and the synchronizer appliers)
             // each watch for the FDv1 directive on their inputs and bail when it is set, so the
             // FDv1 fallback applier owns the transition uncontested. The directive arrives either
             // on UpdateStatus (errorInfo.FDv1Fallback) or on Apply (changeSet.FDv1Fallback) when
@@ -45,16 +66,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             ActionApplierFactory blacklistWhenSuccessOrOff =
                 (actionable) => new ActionApplierBlacklistWhenSuccessOrOff(actionable);
             ActionApplierFactory fastFallbackApplierFactory = (actionable) => new ActionApplierFastFallback(actionable);
-            ActionApplierFactory timedFallbackAndRecoveryApplierFactory =
-                (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger);
+            ActionApplierFactory fdv1SynchronizerApplierFactory =
+                (actionable) => CreateSynchronizerApplierGroup(actionable, sublogger,
+                    timings.InterruptedFallbackTimeout, timings.ValidRecoveryTimeout);
 
             // Before any data has been applied, a synchronizer that stays silent is abandoned after a short
             // startup timeout, if another synchronizer can take over.
             var dataAppliedObserver = new DataAppliedObserver();
             ActionApplierFactory synchronizerApplierFactory =
-                (actionable) => new ActionApplierTimedFallbackAndRecovery(actionable, sublogger,
+                (actionable) => CreateSynchronizerApplierGroup(actionable, sublogger,
+                    timings.InterruptedFallbackTimeout, timings.ValidRecoveryTimeout,
                     () => dataAppliedObserver.DataApplied,
-                    startupFallbackTimeout ?? ActionApplierTimedFallbackAndRecovery.DefaultStartupFallbackTimeout);
+                    startupFallbackTimeout ?? timings.StartupFallbackTimeout);
 
             // The FDv1 fallback applier is phase-agnostic: when the directive is observed it
             // calls BlockAll(FDv2) to remove every FDv2 entry from the outer list, then GoToNext
@@ -116,7 +139,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                                 CompositeEntryKind.FDv2));
                         }
 
-                        return new CompositeSource("Synchronizers", sink, synchronizersFactoryTuples, sublogger);
+                        return new CompositeSource("Synchronizers", sink, synchronizersFactoryTuples, sublogger,
+                            parkPolicy: timings.ParkPolicy, idleEntryFactory: idleEntryFactory);
                     },
                     (actionable) => new CompositeObserver(dataAppliedObserver, synchronizationObserver,
                         fdv1FallbackApplierFactory(actionable)),
@@ -138,11 +162,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                             // The Kind is irrelevant inside this inner sub-composite (its
                             // appliers never call BlockAll); FDv2 is the inert default.
                             fdv1SynchronizersFactoryTuples.Add((fdv1Synchronizers[i],
-                                timedFallbackAndRecoveryApplierFactory,
+                                fdv1SynchronizerApplierFactory,
                                 CompositeEntryKind.FDv2));
                         }
 
-                        return new CompositeSource("FDv1FallbackSynchronizers", sink, fdv1SynchronizersFactoryTuples, sublogger);
+                        return new CompositeSource("FDv1FallbackSynchronizers", sink, fdv1SynchronizersFactoryTuples,
+                            sublogger, parkPolicy: timings.ParkPolicy, idleEntryFactory: idleEntryFactory);
                     },
                     (applier) => fallbackSynchronizationObserver,
                     CompositeEntryKind.FDv1Fallback
@@ -165,7 +190,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 // When the FDv1 directive rides on the status, the FDv1 fallback applier owns the
                 // transition. Bail so we don't double-advance the inner initializers list.
@@ -200,189 +226,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         /// <summary>
-        /// Action applier for synchronizers. It falls back to the next synchronizer when the current one is off,
-        /// stays interrupted for too long, or provides no data in time during startup. It recovers to the first
-        /// synchronizer when a later one stays valid for long enough.
-        /// </summary>
-        /// <remarks>
-        /// Each condition only tells this applier that it is met. This applier is the only one that moves the
-        /// composite, and it moves it at most once.
-        /// </remarks>
-        internal class ActionApplierTimedFallbackAndRecovery : IDataSourceObserver
-        {
-            private readonly ICompositeSourceActionable _actionable;
-            private readonly Logger _log;
-            private readonly object _lock = new object();
-            private readonly TimeSpan _interruptedFallbackTimeout;
-            private readonly TimeSpan _validRecoveryTimeout;
-            private readonly TimeSpan _startupFallbackTimeout;
-            private readonly Func<bool> _hasDataBeenApplied;
-            // Met when the source provides no data within the startup timeout. It is armed only while the data
-            // system has no data.
-            private readonly TimedCondition _startupFallback;
-            // Met when the source stays interrupted for the interrupted fallback timeout.
-            private readonly TimedCondition _interruptedFallback;
-            // Met when a source that is not the first stays valid for the valid recovery timeout.
-            private readonly TimedCondition _validRecovery;
-            // True after this applier moves the composite to another source, or after the FDv1 fallback takes
-            // over. Statuses that its source reports after that are ignored.
-            private bool _retired;
-            private static readonly TimeSpan DefaultInterruptedFallbackTimeout = TimeSpan.FromMinutes(2);
-            private static readonly TimeSpan DefaultValidRecoveryTimeout = TimeSpan.FromMinutes(5);
-            internal static readonly TimeSpan DefaultStartupFallbackTimeout = TimeSpan.FromSeconds(10);
-
-            public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger)
-                : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout)
-            {
-            }
-
-            // hasDataBeenApplied reports whether the data system has applied any data. While it has not, the
-            // current source is abandoned if it provides no data within the startup timeout.
-            public ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
-                Func<bool> hasDataBeenApplied, TimeSpan startupFallbackTimeout)
-                : this(actionable, logger, DefaultInterruptedFallbackTimeout, DefaultValidRecoveryTimeout,
-                    hasDataBeenApplied, startupFallbackTimeout)
-            {
-            }
-
-            internal ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger, TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout)
-                : this(actionable, logger, interruptedFallbackTimeout, validRecoveryTimeout, null, TimeSpan.Zero)
-            {
-            }
-
-            internal ActionApplierTimedFallbackAndRecovery(ICompositeSourceActionable actionable, Logger logger,
-                TimeSpan interruptedFallbackTimeout, TimeSpan validRecoveryTimeout,
-                Func<bool> hasDataBeenApplied, TimeSpan startupFallbackTimeout)
-            {
-                _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
-                _log = logger ?? throw new ArgumentNullException(nameof(logger));
-                _interruptedFallbackTimeout = interruptedFallbackTimeout;
-                _validRecoveryTimeout = validRecoveryTimeout;
-                _hasDataBeenApplied = hasDataBeenApplied;
-                _startupFallbackTimeout = startupFallbackTimeout;
-                _startupFallback = new TimedCondition(startupFallbackTimeout, _lock, OnStartupFallbackMet);
-                _interruptedFallback = new TimedCondition(interruptedFallbackTimeout, _lock, OnInterruptedFallbackMet);
-                _validRecovery = new TimedCondition(validRecoveryTimeout, _lock, OnValidRecoveryMet);
-
-                // An applier is created each time its source becomes the current source, so this times
-                // the source from when it is started.
-                if (_hasDataBeenApplied != null && !_hasDataBeenApplied())
-                {
-                    lock (_lock)
-                    {
-                        _startupFallback.Arm();
-                    }
-                }
-            }
-
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
-            {
-                lock (_lock)
-                {
-                    if (_retired)
-                    {
-                        return;
-                    }
-
-                    // When the FDv1 directive rides on the status, the FDv1 fallback applier owns the
-                    // transition. Stop here, so that this applier does not start the next synchronizer
-                    // before the outer composite disposes this one.
-                    if (newError?.FDv1Fallback == true)
-                    {
-                        Retire();
-                        return;
-                    }
-
-                    switch (newState)
-                    {
-                        case DataSourceState.Off:
-                            // An off source falls back at once. A source with a non-recoverable error is
-                            // not used again.
-                            FallBack(newError != null && !newError.Value.Recoverable);
-                            break;
-                        case DataSourceState.Valid:
-                            _startupFallback.Disarm();
-                            _interruptedFallback.Disarm();
-                            if (!_actionable.IsAtFirst())
-                            {
-                                _validRecovery.Arm();
-                            }
-                            break;
-                        case DataSourceState.Interrupted:
-                            _validRecovery.Disarm();
-                            _interruptedFallback.Arm();
-                            break;
-                        default:
-                            _interruptedFallback.Disarm();
-                            _validRecovery.Disarm();
-                            break;
-                    }
-                }
-            }
-
-            public void Apply(ChangeSet<ItemDescriptor> changeSet)
-            {
-                // Data from the source ends its startup timeout; otherwise only status matters
-                lock (_lock)
-                {
-                    _startupFallback.Disarm();
-                }
-            }
-
-            // The condition callbacks below run while the lock is held.
-
-            private void OnStartupFallbackMet()
-            {
-                // With no other source, the current source keeps running.
-                if (_hasDataBeenApplied() || !_actionable.HasOtherSource())
-                {
-                    return;
-                }
-
-                _log.Info("Current data source has not provided data within {0} seconds of starting, falling back to next source.", _startupFallbackTimeout.TotalSeconds);
-                FallBack(false);
-            }
-
-            private void OnInterruptedFallbackMet()
-            {
-                _log.Warn("Current data source has been interrupted for more than {0} minutes, falling back to next source.", _interruptedFallbackTimeout.TotalMinutes);
-                FallBack(false);
-            }
-
-            private void OnValidRecoveryMet()
-            {
-                _log.Info("Current data source has been valid for more than {0} minutes, recovering to primary source.", _validRecoveryTimeout.TotalMinutes);
-                Retire();
-                _actionable.DisposeCurrent();
-                _actionable.GoToFirst();
-                _actionable.StartCurrent();
-            }
-
-            // Disposes the current source and starts the next one. The caller holds the lock.
-            private void FallBack(bool blockCurrent)
-            {
-                Retire();
-                if (blockCurrent)
-                {
-                    _actionable.BlockCurrent();
-                }
-                _actionable.DisposeCurrent();
-                _actionable.GoToNext();
-                _actionable.StartCurrent();
-            }
-
-            // Stops every condition and makes this applier ignore its source from now on. The caller holds
-            // the lock.
-            private void Retire()
-            {
-                _retired = true;
-                _startupFallback.Disarm();
-                _interruptedFallback.Disarm();
-                _validRecovery.Disarm();
-            }
-        }
-
-        /// <summary>
         /// Action applier that blacklists the current datasource when init occurs or when Off status is seen,
         /// then disposes the current datasource, goes to the next datasource, and starts it.
         /// </summary>
@@ -399,7 +242,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 if (newState != DataSourceState.Off) return;
                 if (newError?.FDv1Fallback == true) return;
@@ -456,7 +300,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _actionable = actionable ?? throw new ArgumentNullException(nameof(actionable));
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 if (newError?.FDv1Fallback != true) return;
                 Trigger();
@@ -497,7 +342,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _dataApplied = true;
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
             }
         }
@@ -529,7 +375,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _initializationTracker.Apply(changeSet, _category);
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details = default)
             {
                 _initializationTracker.UpdateStatus(newState, newError, _category);
             }

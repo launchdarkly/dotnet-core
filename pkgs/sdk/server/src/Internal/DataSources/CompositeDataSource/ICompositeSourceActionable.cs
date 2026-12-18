@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using LaunchDarkly.Sdk.Server.Interfaces;
 
 namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 {
@@ -56,5 +57,34 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
         /// </summary>
         /// <param name="kindMatches">predicate selecting which kinds to remove</param>
         void BlockAll(Predicate<CompositeEntryKind> kindMatches);
+
+        /// <summary>
+        /// Parks the current source's entry: it stays in the list, but it is not used again until its park
+        /// delay has passed. The delay grows with each park in a row. This does not tear down the current
+        /// data source. A composite without a park policy ignores this.
+        /// </summary>
+        /// <remarks>
+        /// Follow this with <see cref="DisposeCurrent"/>, <see cref="GoToNext"/> and
+        /// <see cref="StartCurrent"/>, as for any other move. After a park, the next entry is an idle one that
+        /// waits out a short, randomized delay before the composite moves on to an entry that is not parked.
+        /// </remarks>
+        /// <param name="error">the error that caused the park, if any, for logging</param>
+        void ParkCurrent(DataSourceStatus.ErrorInfo? error);
+
+        /// <summary>
+        /// Resets the park count of the current source's entry, so that its next park is the first in a row.
+        /// </summary>
+        void ResetCurrentParkCount();
+
+        /// <summary>
+        /// Returns whether an entry before the current one in the list is not parked.
+        /// </summary>
+        bool HasMorePreferredEligible();
+
+        /// <summary>
+        /// Returns how long it is until the first parked entry may be used again, or null if no entry is
+        /// parked. An entry whose park delay has passed is not parked.
+        /// </summary>
+        TimeSpan? TimeUntilEarliestUnpark();
     }
 }

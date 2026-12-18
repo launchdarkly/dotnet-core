@@ -1151,7 +1151,18 @@ namespace LaunchDarkly.Sdk.Server.Integrations
             {
                 _log.Debug("updating status to {0}{1}", newState,
                     newError.HasValue ? (" (" + newError.Value + ")") : "");
-                _updates.UpdateStatus(newState, newError);
+
+                // The status is simulated: this data source goes on working. Saying so keeps a data system
+                // that runs this as a synchronizer from acting on the status, for example by parking this
+                // data source, which would stop it delivering updates.
+                if (_updates is IDataSourceUpdatesV2 updatesV2)
+                {
+                    updatesV2.UpdateStatus(newState, newError, new StatusDetails { Simulated = true });
+                }
+                else
+                {
+                    _updates.UpdateStatus(newState, newError);
+                }
             }
         }
 

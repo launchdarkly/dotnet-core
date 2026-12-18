@@ -35,9 +35,47 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         private readonly AtomicBoolean _shuttingDown = new AtomicBoolean(false);
 
         /// <summary>
+        /// The number of successful polls in a row after which the source reports that its reset threshold is
+        /// met.
+        /// </summary>
+        internal const int ResetThresholdPolls = 2;
+
+        // Successful polls in a row. Only the poll task uses it.
+        private int _consecutiveSuccesses;
+
+        /// <summary>
         /// Returns a string representation of this data source for informational purposes.
         /// </summary>
         public override string ToString() => "FDv2PollingDataSource";
+
+        // Reports a status. The details overload is used whenever the sink supports it, so that the composite
+        // knows this source reports its own reset threshold.
+        private void ReportStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details = default)
+        {
+            if (_dataSourceUpdates is IDataSourceUpdatesV2 updatesWithDetails)
+            {
+                updatesWithDetails.UpdateStatus(newState, newError, details);
+            }
+            else
+            {
+                _dataSourceUpdates.UpdateStatus(newState, newError);
+            }
+        }
+
+        // Reports a successful poll as valid, and reports the reset threshold on the poll that meets it.
+        private void ReportSuccessfulPoll()
+        {
+            _consecutiveSuccesses++;
+            ReportStatus(DataSourceState.Valid, null,
+                new StatusDetails { ResetThresholdMet = _consecutiveSuccesses == ResetThresholdPolls });
+        }
+
+        private void ReportFailedPoll(DataSourceState newState, DataSourceStatus.ErrorInfo errorInfo)
+        {
+            _consecutiveSuccesses = 0;
+            ReportStatus(newState, errorInfo);
+        }
 
         internal FDv2PollingDataSource(
             LdClientContext context,
@@ -89,7 +127,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     // This means we got a cached response (304), so we are valid.
                     // We could have previously been interrupted, so we need to return to valid even
                     // if there are no changes.
-                    _dataSourceUpdates.UpdateStatus(DataSourceState.Valid, null);
+                    ReportSuccessfulPoll();
                     return;
                 }
 
@@ -140,8 +178,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             }
             catch (UnsuccessfulResponseException ex)
             {
-                var recoverable = HttpErrors.IsRecoverable(ex.StatusCode);
-                var errorInfo = DataSourceStatus.ErrorInfo.FromHttpError(ex.StatusCode, recoverable);
+                // Every failure is retried: a normal one by this source, and an unexpected one by the data
+                // system after a delay. So the error is reported as recoverable either way.
+                var failureClass = HttpErrors.ClassifyAndLogHttpFailure(_log, ex.StatusCode, "on polling request",
+                    "will retry");
+                var errorInfo = DataSourceStatus.ErrorInfo.FromHttpError(ex.StatusCode, true);
 
                 // Check for LD fallback header
                 if (ex.Headers != null)
@@ -152,14 +193,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         .Any(v => string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
                 }
 
-                if (errorInfo.Recoverable)
+                if (failureClass == FailureClass.Normal)
                 {
-                    _log.Warn(HttpErrors.ErrorMessage(ex.StatusCode, "polling request", "will retry"));
-                    _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
+                    ReportFailedPoll(DataSourceState.Interrupted, errorInfo);
                 }
                 else
                 {
-                    _log.Error(HttpErrors.ErrorMessage(ex.StatusCode, "polling request", ""));
+                    // An unexpected failure is not retried by this source. It stops, and the data system
+                    // decides when to try again.
                     try
                     {
                         _initTask.SetResult(false);
@@ -182,7 +223,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     Time = DateTime.Now,
                     Recoverable = true
                 };
-                _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
+                ReportFailedPoll(DataSourceState.Interrupted, errorInfo);
             }
             catch (Exception ex)
             {
@@ -190,7 +231,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _log.Warn("Polling for feature flag updates failed: {0}", LogValues.ExceptionSummary(ex));
                 _log.Debug(LogValues.ExceptionTrace(ex));
                 var errorInfo = DataSourceStatus.ErrorInfo.FromException(realEx, true); // default to recoverable
-                _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
+                ReportFailedPoll(DataSourceState.Interrupted, errorInfo);
             }
         }
 
@@ -225,7 +266,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Time = DateTime.Now,
                 Recoverable = true
             };
-            _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
+            ReportFailedPoll(DataSourceState.Interrupted, errorInfo);
         }
 
         // Returns true if the action is the outcome of the response, after which no more events are read.
@@ -290,7 +331,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // If the update fails, then we wait until the next poll and try again.
             // This is different from a streaming data source, which will need to re-start to get an initial
             // payload.
-            if (!transactionalDataSourceUpdates.Apply(dataStoreChangeSet)) return;
+            if (!transactionalDataSourceUpdates.Apply(dataStoreChangeSet))
+            {
+                // The data could not be applied, so the poll does not count toward the reset threshold.
+                _consecutiveSuccesses = 0;
+                return;
+            }
 
             // Only mark as initialized after successfully applying a changeset
             if (!_initialized.GetAndSet(true))
@@ -304,7 +350,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // the FDv1 fallback directive the source shuts down instead, as the streaming source does.
             if (!fdv1Fallback)
             {
-                _dataSourceUpdates.UpdateStatus(DataSourceState.Valid, null);
+                ReportSuccessfulPoll();
             }
         }
 
@@ -336,7 +382,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             if (_shuttingDown.GetAndSet(true)) return;
 
             _canceler?.Cancel();
-            _dataSourceUpdates.UpdateStatus(DataSourceState.Off, errorInfo);
+            ReportStatus(DataSourceState.Off, errorInfo);
         }
 
         internal static bool HasFDv1FallbackHeader(

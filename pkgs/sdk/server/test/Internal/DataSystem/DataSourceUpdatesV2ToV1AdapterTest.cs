@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using LaunchDarkly.Sdk.Server.Interfaces;
 using LaunchDarkly.Sdk.Server.Subsystems;
 using Xunit;
 using static LaunchDarkly.Sdk.Server.Subsystems.DataStoreTypes;
@@ -13,6 +14,27 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
 
         private static FullDataSet<ItemDescriptor> MakeDataSet() =>
             new TestDataBuilder().Add(TestDataKind, "key1", 1, new TestItem("item1")).Build();
+
+        [Fact]
+        public void SuccessfulInitReportsValid()
+        {
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            Assert.True(adapter.Init(MakeDataSet()));
+
+            Assert.Equal(DataSourceState.Valid, _sink.StatusUpdates.ExpectValue().State);
+        }
+
+        [Fact]
+        public void InitThatTheStoreRejectsReportsNoStatus()
+        {
+            _sink.AppliesShouldFail = 1;
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            Assert.False(adapter.Init(MakeDataSet()));
+
+            _sink.StatusUpdates.ExpectNoValue();
+        }
 
         [Theory]
         [InlineData(true)]

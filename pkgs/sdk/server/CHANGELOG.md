@@ -1,5 +1,13 @@
 # Changelog
 
+## [8.19.1](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v8.19.0...LaunchDarkly.ServerSdk-v8.19.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* Clear stale persistent store data when an FDv2 full transfer has no items of a kind ([#449](https://github.com/launchdarkly/dotnet-core/issues/449)) ([f9c4ffc](https://github.com/launchdarkly/dotnet-core/commit/f9c4ffcfba302799b7706761c038fb3f8f63b268))
+* Fall back from a silent FDv2 synchronizer during startup ([#402](https://github.com/launchdarkly/dotnet-core/issues/402)) ([a640045](https://github.com/launchdarkly/dotnet-core/commit/a640045ed773a39c87cd9285b500a3db00346628))
+
 ## [8.19.0](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v8.18.0...LaunchDarkly.ServerSdk-v8.19.0) (2026-12-04)
 
 

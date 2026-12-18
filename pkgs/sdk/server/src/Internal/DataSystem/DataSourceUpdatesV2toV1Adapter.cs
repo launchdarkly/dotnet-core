@@ -24,8 +24,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
     /// </para>
     /// <para>
     /// A data source written for FDv1 does not report when its reset threshold is met, so the adapter does
-    /// that for it. It counts successes in a row, a successful Init or a valid status, and reports the reset
-    /// threshold on the second. An interrupted or off status starts the count again. A status that a data
+    /// that for it. It counts successes in a row, a successful Init or Upsert or a valid status, and reports
+    /// the reset threshold on the second. An interrupted or off status starts the count again. A status that a data
     /// source reports with details of its own, as the FDv2 sources do, passes through and is not counted.
     /// One adapter is created for each data source that is started, so the count covers one run.
     /// </para>
@@ -101,7 +101,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
                 shouldPersist: _shouldPersist && _dataSetShouldPersist
             );
 
-            return _destination.Apply(changeSet);
+            // A data source written for FDv1 reports no status when it updates one item, as a stream does for
+            // each change after its first full data set. The update is reported as valid here, as a successful
+            // Init is, so that a stream that is delivering changes can meet the reset threshold.
+            var applied = _destination.Apply(changeSet);
+            if (applied)
+            {
+                UpdateStatus(DataSourceState.Valid, null);
+            }
+            return applied;
         }
 
         public bool Apply(DataStoreTypes.ChangeSet<DataStoreTypes.ItemDescriptor> changeSet) =>

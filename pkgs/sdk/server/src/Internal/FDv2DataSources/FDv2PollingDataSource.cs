@@ -101,7 +101,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 }
 
                 var fdv1Fallback = HasFDv1FallbackHeader(response.Value.Headers);
-                ProcessPollingResponse(response.Value, fdv1Fallback);
+                var completed = ProcessPollingResponse(response.Value, fdv1Fallback);
 
                 // On a successful response carrying the directive, the changeset above already
                 // rode the FDv1Fallback flag through to the appliers, which trigger the fallback
@@ -124,12 +124,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     return;
                 }
 
-                // A response must contain at least one event. A response with no events is not
-                // valid, so report it as invalid data. An initializer then moves to the next
-                // initializer, and a synchronizer polls again.
+                // A response must contain at least one event, and must end in a changeset or a failure. A
+                // response that does neither is not valid, so report it as invalid data. An initializer then
+                // moves to the next initializer, and a synchronizer polls again.
                 if (!response.Value.Events.Any())
                 {
-                    HandleJsonError("FDv2 polling response contains no events");
+                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
+                        "FDv2 polling response contains no events");
+                }
+                else if (!completed)
+                {
+                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
+                        "FDv2 polling response ended before a payload was transferred");
                 }
             }
             catch (UnsuccessfulResponseException ex)
@@ -188,7 +194,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             }
         }
 
-        private void ProcessPollingResponse(FDv2PollingResponse response, bool fdv1Fallback)
+        // A response has one outcome: its first changeset, or its first failure. Events after that are not
+        // read, so a response that fails applies nothing. Returns false if the response ended with neither.
+        private bool ProcessPollingResponse(FDv2PollingResponse response, bool fdv1Fallback)
         {
             lock (_protocolLock)
             {
@@ -197,18 +205,22 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 foreach (var evt in response.Events)
                 {
                     var action = _protocolHandler.HandleEvent(evt);
-                    ProcessProtocolAction(action, fdv1Fallback);
+                    if (ProcessProtocolAction(action, fdv1Fallback))
+                    {
+                        return true;
+                    }
                 }
             }
+            return false;
         }
 
-        private void HandleJsonError(string message)
+        private void ReportInvalidResponse(DataSourceStatus.ErrorKind kind, string message)
         {
             _log.Error("LaunchDarkly polling request received invalid data: {0}", message);
 
             var errorInfo = new DataSourceStatus.ErrorInfo
             {
-                Kind = DataSourceStatus.ErrorKind.InvalidData,
+                Kind = kind,
                 Message = message,
                 Time = DateTime.Now,
                 Recoverable = true
@@ -216,26 +228,41 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
         }
 
-        private void ProcessProtocolAction(IFDv2ProtocolAction action, bool fdv1Fallback)
+        // Returns true if the action is the outcome of the response, after which no more events are read.
+        private bool ProcessProtocolAction(IFDv2ProtocolAction action, bool fdv1Fallback)
         {
             switch (action)
             {
                 case FDv2ActionChangeset changesetAction:
                     ProcessChangeSet(changesetAction.Changeset, fdv1Fallback);
-                    break;
+                    return true;
                 case FDv2ActionError errorAction:
+                    // The service could not send the payload, and a polling response has nothing after it
+                    // that could recover, so the data received so far is discarded.
                     _log.Error("FDv2 error event: {0} - {1}", errorAction.Id, errorAction.Reason);
-                    break;
+                    ReportInvalidResponse(DataSourceStatus.ErrorKind.Unknown, errorAction.Reason);
+                    return true;
                 case FDv2ActionGoodbye goodbyeAction:
                     _log.Info("FDv2 server disconnecting: {0}", goodbyeAction.Reason);
                     break;
                 case FDv2ActionInternalError internalErrorAction:
                     _log.Error("FDv2 protocol error ({0}): {1}", internalErrorAction.ErrorType,
                         internalErrorAction.Message);
-                    // Handle JsonError by updating status to Interrupted with InvalidData error kind
-                    if (internalErrorAction.ErrorType == FDv2ProtocolErrorType.JsonError)
+                    switch (internalErrorAction.ErrorType)
                     {
-                        HandleJsonError(internalErrorAction.Message);
+                        case FDv2ProtocolErrorType.UnknownEvent:
+                            // An event type this SDK does not know is skipped, so that the service can add
+                            // event types.
+                            break;
+                        case FDv2ProtocolErrorType.JsonError:
+                        case FDv2ProtocolErrorType.MissingPayload:
+                            ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
+                                internalErrorAction.Message);
+                            return true;
+                        default:
+                            ReportInvalidResponse(DataSourceStatus.ErrorKind.Unknown,
+                                internalErrorAction.Message);
+                            return true;
                     }
                     break;
                 case FDv2ActionNone _:
@@ -247,6 +274,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     _log.Error("Unhandled FDv2 Protocol Action.");
                     break;
             }
+            return false;
         }
 
         private void ProcessChangeSet(FDv2ChangeSet fdv2ChangeSet, bool fdv1Fallback)

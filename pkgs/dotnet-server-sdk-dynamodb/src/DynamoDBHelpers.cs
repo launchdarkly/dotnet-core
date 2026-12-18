@@ -26,7 +26,23 @@ namespace LaunchDarkly.Sdk.Server.Integrations
                 {
                     { tableName, batch }
                 });
-                await client.BatchWriteItemAsync(request);
+                var resp = await client.BatchWriteItemAsync(request);
+                if (resp != null && resp.UnprocessedItems != null)
+                {
+                    int unprocessedCount = 0;
+                    foreach (var entry in resp.UnprocessedItems)
+                    {
+                        if (entry.Value != null)
+                        {
+                            unprocessedCount += entry.Value.Count;
+                        }
+                    }
+                    if (unprocessedCount > 0)
+                    {
+                        throw new InvalidOperationException(
+                            string.Format("DynamoDB BatchWriteItem returned {0} unprocessed item(s)", unprocessedCount));
+                    }
+                }
             }
         }
 

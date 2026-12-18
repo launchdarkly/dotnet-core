@@ -107,7 +107,6 @@ namespace LaunchDarkly.Sdk.Client.Internal.DataSources
                             _log.Debug("Get all flags returned 304: not modified");
                             return new WebResponse(304, null, "Get all flags returned 304: not modified");
                         }
-                        _etag = response.Headers.ETag;
                         //We ensure the status code after checking for 304, because 304 isn't considered success
                         if (!response.IsSuccessStatusCode)
                         {
@@ -115,6 +114,10 @@ namespace LaunchDarkly.Sdk.Client.Internal.DataSources
                         }
 
                         var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        // Make sure the body can be parsed before storing the ETag: if it can't be used, we must
+                        // not send its ETag back, or the server could answer 304 and we would never receive the data.
+                        DataModelSerialization.DeserializeV1Schema(content);
+                        _etag = response.Headers.ETag;
                         return new WebResponse(200, content, null);
                     }
                 }

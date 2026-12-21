@@ -114,6 +114,50 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Fact]
+        public async Task StreamThatTheServerClosesBeforeTheResetThresholdReportsNoReset()
+        {
+            using (var dataSource = MakeDataSource(resetThreshold: TimeSpan.FromMilliseconds(100)))
+            {
+                // A stream becomes healthy, and the server closes it without an error before the threshold.
+                _ = dataSource.Start();
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent",
+                    CreateServerIntentJson("none", "test-payload", 1)));
+                _mockEventSource.TriggerClose();
+
+                // No stream is open when the threshold passes, so no reset is reported.
+                await Task.Delay(TimeSpan.FromMilliseconds(400));
+
+                Assert.DoesNotContain(_updateSink.AllStatusDetails.ToArray(), d => d.ResetThresholdMet);
+            }
+        }
+
+        [Fact]
+        public async Task StreamThatFollowsOneTheServerClosedIsTimedAgain()
+        {
+            using (var dataSource = MakeDataSource(resetThreshold: TimeSpan.FromMilliseconds(100)))
+            {
+                // A stream becomes healthy and the server closes it without an error.
+                _ = dataSource.Start();
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent",
+                    CreateServerIntentJson("none", "test-payload", 1)));
+                _mockEventSource.TriggerClose();
+
+                // The event source reconnects, and the new stream becomes healthy and stays open.
+                _mockEventSource.TriggerOpen();
+                _mockEventSource.TriggerMessage(CreateMessageEvent("server-intent",
+                    CreateServerIntentJson("none", "test-payload", 1)));
+
+                await Task.Delay(TimeSpan.FromMilliseconds(400));
+
+                // Each stream reports valid, and the second one goes on to report the reset.
+                Assert.Equal(new[] { false, false, true },
+                    _updateSink.AllStatusDetails.ToArray().Select(d => d.ResetThresholdMet).ToArray());
+            }
+        }
+
+        [Fact]
         public async Task StreamThatFailsBeforeTheResetThresholdReportsNoReset()
         {
             using (var dataSource = MakeDataSource(resetThreshold: TimeSpan.FromMilliseconds(100)))
@@ -1191,6 +1235,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             public void TriggerOpen(IEnumerable<KeyValuePair<string, IEnumerable<string>>> headers = null)
             {
                 Opened?.Invoke(this, new StateChangedEventArgs(ReadyState.Open, headers));
+            }
+
+            // The server closes the stream without an error.
+            public void TriggerClose()
+            {
+                Closed?.Invoke(this, new StateChangedEventArgs(ReadyState.Closed, null));
             }
 
             public void TriggerMessage(MessageReceivedEventArgs args)

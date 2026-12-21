@@ -124,6 +124,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             _es.MessageReceived += OnMessage;
             _es.Error += OnError;
             _es.Opened += OnOpen;
+            _es.Closed += OnClosed;
         }
 
         public void Dispose()
@@ -153,11 +154,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // GetAndSet returns the OLD value, so if it was already true, we return early
             if (_shuttingDown.GetAndSet(true)) return;
 
-            // This does not take the reset timer's lock. The composite disposes of the source while holding
-            // its own lock, and the timer may hold the reset timer's lock while its report waits for the
-            // composite. A report after shutdown is dropped anyway, since the composite has cut off this
-            // source's sink by then, or the failure that led here already cancelled the timer.
-            Interlocked.Exchange(ref _resetTimer, null)?.Cancel();
+            // A report after shutdown is dropped anyway, since the composite has cut off this source's sink by
+            // then, or the failure that led here already cancelled the timer.
+            CancelResetTimerWithoutLock();
 
             _es.Close();
 
@@ -218,6 +217,14 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _resetTimer?.Cancel();
                 _resetTimer = null;
             }
+        }
+
+        // Stops timing the stream without taking the reset timer's lock, for a caller that the composite may
+        // have reached while holding its own lock, as it does when it disposes of this source. The timer may
+        // hold the reset timer's lock while its report waits for the composite.
+        private void CancelResetTimerWithoutLock()
+        {
+            Interlocked.Exchange(ref _resetTimer, null)?.Cancel();
         }
 
         public Task<bool> Start()
@@ -465,6 +472,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             _log.Debug("EventSource Opened");
             RecordStreamInit(false);
+        }
+
+        private void OnClosed(object sender, StateChangedEventArgs e)
+        {
+            // A stream that has ended is no longer healthy, whatever ended it. The server can close a stream
+            // without an error, so the timer is stopped here and not only when a stream fails. The next
+            // stream is then timed from its own first valid result. The event source also raises this event
+            // inside Close, which Shutdown calls, so the reset timer's lock is not taken.
+            CancelResetTimerWithoutLock();
         }
 
         private void RecordStreamInit(bool failed)

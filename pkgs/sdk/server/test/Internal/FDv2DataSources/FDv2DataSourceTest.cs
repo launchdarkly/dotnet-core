@@ -2426,6 +2426,171 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             }
         }
 
+        // With initializers and an FDv1 fallback but no FDv2 synchronizer, the FDv1 fallback is never
+        // used. A directive on the initializer's payload still applies that payload. Mirrors the harness
+        // suite "directive on polling initializer without synchronizers does not engage FDv1" (payload).
+        [Fact]
+        public async Task InitializerSuccessWithFDv1FallbackDirectiveWithoutSynchronizersDoesNotEngageFDv1()
+        {
+            var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
+            var fdv1Started = false;
+            SourceFactory initializerFactory = (updatesSink) =>
+                new MockDataSourceWithInit(async () =>
+                {
+                    updatesSink.Apply(new ChangeSet<ItemDescriptor>(
+                        ChangeSetType.Full,
+                        Selector.Make(1, "init-state"),
+                        new Dictionary<DataKind, KeyedItems<ItemDescriptor>>(),
+                        null,
+                        fdv1Fallback: true));
+                    updatesSink.UpdateStatus(
+                        DataSourceState.Off,
+                        new DataSourceStatus.ErrorInfo
+                        {
+                            Kind = DataSourceStatus.ErrorKind.Unknown,
+                            Time = DateTime.Now,
+                            FDv1Fallback = true
+                        });
+                    await Task.Yield();
+                });
+
+            var dataSource = CreateWithoutSynchronizers(capturingSink, initializerFactory, () => fdv1Started = true);
+            try
+            {
+                Assert.True(await StartWithTimeout(dataSource), "Start should complete with the initializer's data");
+                var apply = capturingSink.Applies.ExpectValue(TimeSpan.FromSeconds(2));
+                Assert.Equal("init-state", apply.Selector.State);
+
+                AssertDataSourceEndsWithoutFDv1(capturingSink, () => fdv1Started);
+            }
+            finally
+            {
+                dataSource.Dispose();
+            }
+        }
+
+        // With initializers and an FDv1 fallback but no FDv2 synchronizer, a directive on an
+        // initializer's error does not start the FDv1 fallback. Mirrors the harness suite
+        // "directive on polling initializer without synchronizers does not engage FDv1" (error).
+        [Fact]
+        public async Task InitializerErrorWithFDv1FallbackDirectiveWithoutSynchronizersDoesNotEngageFDv1()
+        {
+            var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
+            var fdv1Started = false;
+            SourceFactory initializerFactory = (updatesSink) =>
+                new MockDataSourceWithInit(async () =>
+                {
+                    updatesSink.UpdateStatus(
+                        DataSourceState.Off,
+                        new DataSourceStatus.ErrorInfo
+                        {
+                            Kind = DataSourceStatus.ErrorKind.ErrorResponse,
+                            StatusCode = 500,
+                            FDv1Fallback = true,
+                            Recoverable = true,
+                            Time = DateTime.Now
+                        });
+                    await Task.Yield();
+                });
+
+            var dataSource = CreateWithoutSynchronizers(capturingSink, initializerFactory, () => fdv1Started = true);
+            try
+            {
+                Assert.False(await StartWithTimeout(dataSource), "Start should fail because no source provided data");
+                AssertDataSourceEndsWithoutFDv1(capturingSink, () => fdv1Started);
+                capturingSink.Applies.ExpectNoValue(TimeSpan.FromMilliseconds(100));
+            }
+            finally
+            {
+                dataSource.Dispose();
+            }
+        }
+
+        // Without a directive, the end of the initializers also does not start the FDv1 fallback when no
+        // FDv2 synchronizer is configured. The FDv1 fallback entry would otherwise be the next entry after
+        // the initializers.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task InitializersFinishingWithoutSynchronizersDoNotEngageFDv1(bool initializerSucceeds)
+        {
+            var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
+            var fdv1Started = false;
+            SourceFactory initializerFactory = (updatesSink) =>
+                new MockDataSourceWithInit(async () =>
+                {
+                    if (initializerSucceeds)
+                    {
+                        updatesSink.Apply(new ChangeSet<ItemDescriptor>(
+                            ChangeSetType.Full,
+                            Selector.Make(1, "init-state"),
+                            new Dictionary<DataKind, KeyedItems<ItemDescriptor>>(),
+                            null));
+                    }
+                    else
+                    {
+                        updatesSink.UpdateStatus(
+                            DataSourceState.Off,
+                            new DataSourceStatus.ErrorInfo
+                            {
+                                Kind = DataSourceStatus.ErrorKind.ErrorResponse,
+                                StatusCode = 500,
+                                Recoverable = true,
+                                Time = DateTime.Now
+                            });
+                    }
+                    await Task.Yield();
+                });
+
+            var dataSource = CreateWithoutSynchronizers(capturingSink, initializerFactory, () => fdv1Started = true);
+            try
+            {
+                Assert.Equal(initializerSucceeds, await StartWithTimeout(dataSource));
+                AssertDataSourceEndsWithoutFDv1(capturingSink, () => fdv1Started);
+            }
+            finally
+            {
+                dataSource.Dispose();
+            }
+        }
+
+        // Creates a data source with one initializer, no FDv2 synchronizers, and an FDv1 fallback whose
+        // start calls onFdv1Started.
+        private IDataSource CreateWithoutSynchronizers(CapturingDataSourceUpdatesWithHeaders sink,
+            SourceFactory initializerFactory, Action onFdv1Started)
+        {
+            SourceFactory fdv1Factory = (updatesSink) =>
+                new MockDataSourceWithInit(async () =>
+                {
+                    onFdv1Started();
+                    updatesSink.UpdateStatus(DataSourceState.Valid, null);
+                    await Task.Yield();
+                });
+
+            return FDv2DataSource.CreateFDv2DataSource(
+                sink,
+                new List<SourceFactory> { initializerFactory },
+                new List<SourceFactory>(),
+                new List<SourceFactory> { fdv1Factory },
+                TestLogger);
+        }
+
+        // The data source reports Off when its sources are exhausted. If the FDv1 fallback took over, it
+        // would start before that point and report Valid instead.
+        private static void AssertDataSourceEndsWithoutFDv1(CapturingDataSourceUpdatesWithHeaders sink,
+            Func<bool> fdv1Started)
+        {
+            var deadline = DateTime.Now + TimeSpan.FromSeconds(5);
+            while (DateTime.Now < deadline &&
+                   !sink.GetAllStatusUpdates().Any(s => s.State == DataSourceState.Off))
+            {
+                Thread.Sleep(10);
+            }
+
+            Assert.Contains(sink.GetAllStatusUpdates(), s => s.State == DataSourceState.Off);
+            Assert.False(fdv1Started(), "FDv1 fallback must not start without an FDv2 synchronizer");
+        }
+
         // End-to-end test using the REAL FDv2StreamingDataSource: 403 error response with the
         // x-ld-fd-fallback header. Mirrors the harness suite "directive on streaming error
         // engages FDv1 fallback".

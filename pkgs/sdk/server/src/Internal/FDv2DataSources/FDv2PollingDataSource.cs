@@ -103,9 +103,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 var fdv1Fallback = HasFDv1FallbackHeader(response.Value.Headers);
                 var completed = ProcessPollingResponse(response.Value, fdv1Fallback);
 
-                // On a successful response carrying the directive, the changeset above already
-                // rode the FDv1Fallback flag through to the appliers, which trigger the fallback
-                // transition. Tear down the polling loop here so we stop hitting the server.
+                // A response carrying the directive ends the polling loop, so we stop hitting the server, and
+                // the directive is reported whether or not the response could be used. On a successful response
+                // the changeset above already rode the FDv1Fallback flag through to the appliers.
                 if (fdv1Fallback)
                 {
                     _log.Info("LaunchDarkly polling response indicates fallback to FDv1");
@@ -214,9 +214,16 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             return false;
         }
 
-        private void ReportInvalidResponse(DataSourceStatus.ErrorKind kind, string message)
+        // When the response carries the FDv1 fallback directive, the directive is its outcome, and it is reported
+        // when the source shuts down after the response. An interrupted status reported first could make the data
+        // system move on before it sees the directive.
+        private void ReportInvalidResponse(DataSourceStatus.ErrorKind kind, string message, bool fdv1Fallback = false)
         {
             _log.Error("LaunchDarkly polling request received invalid data: {0}", message);
+            if (fdv1Fallback)
+            {
+                return;
+            }
 
             var errorInfo = new DataSourceStatus.ErrorInfo
             {
@@ -240,7 +247,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     // The service could not send the payload, and a polling response has nothing after it
                     // that could recover, so the data received so far is discarded.
                     _log.Error("FDv2 error event: {0} - {1}", errorAction.Id, errorAction.Reason);
-                    ReportInvalidResponse(DataSourceStatus.ErrorKind.Unknown, errorAction.Reason);
+                    ReportInvalidResponse(DataSourceStatus.ErrorKind.Unknown, errorAction.Reason, fdv1Fallback);
                     return true;
                 case FDv2ActionGoodbye goodbyeAction:
                     _log.Info("FDv2 server disconnecting: {0}", goodbyeAction.Reason);
@@ -257,11 +264,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                         case FDv2ProtocolErrorType.JsonError:
                         case FDv2ProtocolErrorType.MissingPayload:
                             ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
-                                internalErrorAction.Message);
+                                internalErrorAction.Message, fdv1Fallback);
                             return true;
                         default:
                             ReportInvalidResponse(DataSourceStatus.ErrorKind.Unknown,
-                                internalErrorAction.Message);
+                                internalErrorAction.Message, fdv1Fallback);
                             return true;
                     }
                     break;

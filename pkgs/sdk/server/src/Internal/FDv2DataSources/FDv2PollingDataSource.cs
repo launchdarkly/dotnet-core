@@ -31,6 +31,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         private CancellationTokenSource _canceler;
         private string _environmentId;
 
+        // Why the current response was rejected, when it also carries the FDv1 fallback directive, so that the
+        // directive's status can carry the reason. Polls run one at a time, and each one starts by clearing it.
+        private DataSourceStatus.ErrorInfo? _rejectionWithFallback;
+
         private bool _disposed = false;
         private readonly AtomicBoolean _shuttingDown = new AtomicBoolean(false);
 
@@ -79,6 +83,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         private async Task UpdateTaskAsync()
         {
             _log.Debug("Polling LaunchDarkly for feature flag updates");
+            _rejectionWithFallback = null;
             try
             {
                 var selector = _selectorSource();
@@ -103,15 +108,32 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 var fdv1Fallback = HasFDv1FallbackHeader(response.Value.Headers);
                 var completed = ProcessPollingResponse(response.Value, fdv1Fallback);
 
+                // A response must contain at least one event, and must end in a changeset or a failure. A
+                // response that does neither is not valid, so report it as invalid data. An initializer then
+                // moves to the next initializer, and a synchronizer polls again.
+                if (!response.Value.Events.Any())
+                {
+                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
+                        "FDv2 polling response contains no events", fdv1Fallback);
+                }
+                else if (!completed)
+                {
+                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
+                        "FDv2 polling response ended before a payload was transferred", fdv1Fallback);
+                }
+
                 // A response carrying the directive ends the polling loop, so we stop hitting the server, and
                 // the directive is reported whether or not the response could be used. On a successful response
-                // the changeset above already rode the FDv1Fallback flag through to the appliers.
+                // the changeset above already rode the FDv1Fallback flag through to the appliers. When the
+                // response was rejected, the status carries the reason.
                 if (fdv1Fallback)
                 {
                     _log.Info("LaunchDarkly polling response indicates fallback to FDv1");
+                    var rejection = _rejectionWithFallback;
                     var fallbackError = new DataSourceStatus.ErrorInfo
                     {
-                        Kind = DataSourceStatus.ErrorKind.Unknown,
+                        Kind = rejection?.Kind ?? DataSourceStatus.ErrorKind.Unknown,
+                        Message = rejection?.Message,
                         Time = DateTime.Now,
                         FDv1Fallback = true
                     };
@@ -121,21 +143,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     // complete. TrySet is a no-op if ProcessChangeSet already set it to true.
                     _initTask.TrySetResult(false);
                     Shutdown(fallbackError);
-                    return;
-                }
-
-                // A response must contain at least one event, and must end in a changeset or a failure. A
-                // response that does neither is not valid, so report it as invalid data. An initializer then
-                // moves to the next initializer, and a synchronizer polls again.
-                if (!response.Value.Events.Any())
-                {
-                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
-                        "FDv2 polling response contains no events");
-                }
-                else if (!completed)
-                {
-                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
-                        "FDv2 polling response ended before a payload was transferred");
                 }
             }
             catch (UnsuccessfulResponseException ex)
@@ -215,15 +222,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         // When the response carries the FDv1 fallback directive, the directive is its outcome, and it is reported
-        // when the source shuts down after the response. An interrupted status reported first could make the data
-        // system move on before it sees the directive.
-        private void ReportInvalidResponse(DataSourceStatus.ErrorKind kind, string message, bool fdv1Fallback = false)
+        // when the source shuts down after the response, with this rejection as its reason. An interrupted status
+        // reported first could make the data system move on before it sees the directive.
+        private void ReportInvalidResponse(DataSourceStatus.ErrorKind kind, string message, bool fdv1Fallback)
         {
             _log.Error("LaunchDarkly polling request received invalid data: {0}", message);
-            if (fdv1Fallback)
-            {
-                return;
-            }
 
             var errorInfo = new DataSourceStatus.ErrorInfo
             {
@@ -232,6 +235,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Time = DateTime.Now,
                 Recoverable = true
             };
+            if (fdv1Fallback)
+            {
+                _rejectionWithFallback = errorInfo;
+                return;
+            }
             _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
         }
 

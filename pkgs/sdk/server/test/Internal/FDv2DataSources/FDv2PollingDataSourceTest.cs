@@ -917,12 +917,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         }
 
         [Theory]
-        [InlineData("error event")]
-        [InlineData("payload transferred without intent")]
-        [InlineData("intent with no payloads")]
-        [InlineData("malformed put")]
-        [InlineData("no payload transferred")]
-        public void RejectedResponseWithTheFallbackHeaderReportsOnlyTheDirective(string body)
+        [InlineData("error event", DataSourceStatus.ErrorKind.Unknown)]
+        [InlineData("payload transferred without intent", DataSourceStatus.ErrorKind.Unknown)]
+        [InlineData("intent with no payloads", DataSourceStatus.ErrorKind.InvalidData)]
+        [InlineData("malformed put", DataSourceStatus.ErrorKind.InvalidData)]
+        [InlineData("no payload transferred", DataSourceStatus.ErrorKind.InvalidData)]
+        public void RejectedResponseWithTheFallbackHeaderReportsOnlyTheDirective(string body,
+            DataSourceStatus.ErrorKind expectedKind)
         {
             _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
                 .ReturnsAsync(() => CreatePollingResponseWithHeaders(RejectedBody(body), FallbackHeaders));
@@ -932,12 +933,42 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _ = dataSource.Start();
 
                 // An interrupted status without the directive would let a data system move on before it sees the
-                // directive, so the directive is the only status.
+                // directive, so the directive is the only status. It carries the reason the response was rejected.
+                var status = _updateSink.StatusUpdates.ExpectValue();
+                Assert.Equal(DataSourceState.Off, status.State);
+                Assert.True(status.LastError?.FDv1Fallback);
+                Assert.Equal(expectedKind, status.LastError.Value.Kind);
+                Assert.False(string.IsNullOrEmpty(status.LastError.Value.Message));
+                _updateSink.StatusUpdates.ExpectNoValue();
+                _updateSink.Applies.ExpectNoValue();
+            }
+        }
+
+        [Fact]
+        public void ResponseWithTheFallbackHeaderWhoseDataCannotBeAppliedReportsOnlyTheDirective()
+        {
+            _updateSink.AppliesShouldFail = 1;
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() => CreatePollingResponseWithHeaders(new[]
+                {
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1)
+                }, FallbackHeaders));
+
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                var startTask = dataSource.Start();
+
+                // The sink reports its own failure. The source reports only the directive, and does not
+                // initialize.
+                _updateSink.Applies.ExpectValue();
                 var status = _updateSink.StatusUpdates.ExpectValue();
                 Assert.Equal(DataSourceState.Off, status.State);
                 Assert.True(status.LastError?.FDv1Fallback);
                 _updateSink.StatusUpdates.ExpectNoValue();
-                _updateSink.Applies.ExpectNoValue();
+                Assert.False(dataSource.Initialized);
+                Assert.True(startTask.IsCompleted);
+                Assert.False(startTask.Result);
             }
         }
 

@@ -1106,6 +1106,11 @@ namespace LaunchDarkly.Sdk.Server.Integrations
             private readonly IDataSourceUpdates _updates;
             private readonly Logger _log;
 
+            // A data source reports nothing until it is started. The test data can be updated at any time,
+            // so an update made before then is not passed on. Starting delivers the whole of the current
+            // test data, which includes it.
+            private volatile bool _started;
+
             internal DataSourceImpl(TestData parent, IDataSourceUpdates updates, Logger log)
             {
                 _parent = parent;
@@ -1115,6 +1120,8 @@ namespace LaunchDarkly.Sdk.Server.Integrations
 
             public Task<bool> Start()
             {
+                // Set before the data is read, so that an update made in between is passed on and not lost.
+                _started = true;
                 _updates.Init(_parent.MakeInitData());
                 _updates.UpdateStatus(DataSourceState.Valid, null);
                 return Task.FromResult(true);
@@ -1129,6 +1136,12 @@ namespace LaunchDarkly.Sdk.Server.Integrations
 
             internal void DoInit(FullDataSet<ItemDescriptor> data)
             {
+                if (!_started)
+                {
+                    _log.Debug("not sending the test data yet because the data source has not been started;"
+                               + " it will be delivered when the data source starts");
+                    return;
+                }
                 _log.Debug("using initial test data:\n{0}",
                     LogValues.Defer(() =>
                         string.Join("\n", data.Data.Select(coll =>
@@ -1142,6 +1155,12 @@ namespace LaunchDarkly.Sdk.Server.Integrations
 
             internal void DoUpdate(DataKind kind, string key, ItemDescriptor item)
             {
+                if (!_started)
+                {
+                    _log.Debug("not sending the update to \"{0}\" in {1} yet because the data source has not been"
+                               + " started; it will be delivered when the data source starts", key, kind.Name);
+                    return;
+                }
                 _log.Debug("updating \"{0}\" in {1} to {2}", key, kind.Name, LogValues.Defer(() =>
                     kind.Serialize(item)));
                 _updates.Upsert(kind, key, item);
@@ -1149,6 +1168,13 @@ namespace LaunchDarkly.Sdk.Server.Integrations
 
             internal void DoUpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
             {
+                if (!_started)
+                {
+                    // Unlike an update to the data, a status is not kept, so starting does not deliver it.
+                    _log.Warn("ignoring a status update to {0} because the data source has not been started yet;"
+                              + " a status is only reported by a data source that is running", newState);
+                    return;
+                }
                 _log.Debug("updating status to {0}{1}", newState,
                     newError.HasValue ? (" (" + newError.Value + ")") : "");
 

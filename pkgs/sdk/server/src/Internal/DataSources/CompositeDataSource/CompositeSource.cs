@@ -303,8 +303,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _currentDataSource = dataSource;
 
                 // The action applier is created only once the data source exists. If the factory throws, no
-                // applier is left behind to act on whichever data source becomes current later. The data
-                // source has not been started yet, so it cannot have reported anything to the applier.
+                // applier is left behind to act on whichever data source becomes current later. A data source
+                // reports nothing until it is started, so it cannot have reported anything to the applier.
                 if (entry.ActionApplierFactory != null)
                 {
                     var applier = entry.ActionApplierFactory(this);

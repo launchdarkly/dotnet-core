@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using LaunchDarkly.Sdk.Internal.Http;
 using LaunchDarkly.Sdk.Server.Interfaces;
+using LaunchDarkly.Sdk.Server.Internal.DataSources;
 using LaunchDarkly.Sdk.Server.Internal.DataSystem;
 using LaunchDarkly.Sdk.Server.Internal.FDv2Payloads;
 using LaunchDarkly.Sdk.Server.Subsystems;
@@ -955,6 +956,141 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             Assert.True(status.LastError.Value.Recoverable);
             _updateSink.Applies.ExpectNoValue();
             _updateSink.StatusUpdates.ExpectNoValue();
+        }
+
+        private static readonly List<KeyValuePair<string, IEnumerable<string>>> FallbackHeaders =
+            new List<KeyValuePair<string, IEnumerable<string>>>
+            {
+                new KeyValuePair<string, IEnumerable<string>>("x-ld-fd-fallback", new[] { "true" })
+            };
+
+        // Bodies that the source rejects, by name, for the theories below.
+        private static FDv2Event[] RejectedBody(string name)
+        {
+            switch (name)
+            {
+                case "error event":
+                    return new[]
+                    {
+                        CreateServerIntentEvent("xfer-full", "p1", 1),
+                        CreateErrorEvent("p1", "test error reason")
+                    };
+                case "payload transferred without intent":
+                    return new[] { CreatePayloadTransferredEvent("(p:p1:1)", 1) };
+                case "intent with no payloads":
+                    return new[]
+                    {
+                        new FDv2Event(FDv2EventTypes.ServerIntent, JsonDocument.Parse(@"{""payloads"":[]}").RootElement)
+                    };
+                case "malformed put":
+                    return new[] { CreateServerIntentEvent("xfer-full", "p1", 1), CreateMalformedPutObjectEvent() };
+                case "no payload transferred":
+                    return new[] { CreateServerIntentEvent("xfer-full", "p1", 1) };
+                default:
+                    throw new ArgumentException(name);
+            }
+        }
+
+        [Theory]
+        [InlineData("error event", DataSourceStatus.ErrorKind.Unknown)]
+        [InlineData("payload transferred without intent", DataSourceStatus.ErrorKind.Unknown)]
+        [InlineData("intent with no payloads", DataSourceStatus.ErrorKind.InvalidData)]
+        [InlineData("malformed put", DataSourceStatus.ErrorKind.InvalidData)]
+        [InlineData("no payload transferred", DataSourceStatus.ErrorKind.InvalidData)]
+        public void RejectedResponseWithTheFallbackHeaderReportsOnlyTheDirective(string body,
+            DataSourceStatus.ErrorKind expectedKind)
+        {
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() => CreatePollingResponseWithHeaders(RejectedBody(body), FallbackHeaders));
+
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                _ = dataSource.Start();
+
+                // An interrupted status without the directive would let a data system move on before it sees the
+                // directive, so the directive is the only status. It carries the reason the response was rejected.
+                var status = _updateSink.StatusUpdates.ExpectValue();
+                Assert.Equal(DataSourceState.Off, status.State);
+                Assert.True(status.LastError?.FDv1Fallback);
+                Assert.Equal(expectedKind, status.LastError.Value.Kind);
+                Assert.False(string.IsNullOrEmpty(status.LastError.Value.Message));
+                _updateSink.StatusUpdates.ExpectNoValue();
+                _updateSink.Applies.ExpectNoValue();
+            }
+        }
+
+        [Fact]
+        public void ResponseWithTheFallbackHeaderWhoseDataCannotBeAppliedReportsOnlyTheDirective()
+        {
+            _updateSink.AppliesShouldFail = 1;
+            _mockRequestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                .ReturnsAsync(() => CreatePollingResponseWithHeaders(new[]
+                {
+                    CreateServerIntentEvent("xfer-full", "p1", 1),
+                    CreatePayloadTransferredEvent("(p:p1:1)", 1)
+                }, FallbackHeaders));
+
+            using (var dataSource = MakeDataSource(TimeSpan.FromHours(1)))
+            {
+                var startTask = dataSource.Start();
+
+                // The sink reports its own failure. The source reports only the directive, and does not
+                // initialize.
+                _updateSink.Applies.ExpectValue();
+                var status = _updateSink.StatusUpdates.ExpectValue();
+                Assert.Equal(DataSourceState.Off, status.State);
+                Assert.True(status.LastError?.FDv1Fallback);
+                _updateSink.StatusUpdates.ExpectNoValue();
+                Assert.False(dataSource.Initialized);
+                Assert.True(startTask.IsCompleted);
+                Assert.False(startTask.Result);
+            }
+        }
+
+        private sealed class StartRecordingDataSource : IDataSource
+        {
+            private readonly TaskCompletionSource<bool> _started;
+            public StartRecordingDataSource(TaskCompletionSource<bool> started) { _started = started; }
+            public Task<bool> Start() { _started.TrySetResult(true); return Task.FromResult(true); }
+            public bool Initialized => false;
+            public void Dispose() { }
+        }
+
+        [Theory]
+        [InlineData("error event")]
+        [InlineData("payload transferred without intent")]
+        public async Task DataSystemFallsBackToFDv1WhenARejectedInitializerResponseCarriesTheDirective(string body)
+        {
+            // The polling initializer receives the directive with a body it rejects. The data system must start the
+            // FDv1 fallback synchronizer every time, and not the FDv2 synchronizer or nothing at all. This was a race,
+            // so it is run many times.
+            const int runs = 20;
+            for (var i = 0; i < runs; i++)
+            {
+                var fdv2Started = new TaskCompletionSource<bool>();
+                var fdv1Started = new TaskCompletionSource<bool>();
+                var requestor = new Mock<IFDv2PollingRequestor>();
+                requestor.Setup(r => r.PollingRequestAsync(It.IsAny<Selector>()))
+                    .ReturnsAsync(() => CreatePollingResponseWithHeaders(RejectedBody(body), FallbackHeaders));
+
+                SourceFactory initializer = sink => new FDv2PollingDataSource(BasicContext,
+                    new DataSourceUpdatesV2ToV1Adapter(sink), requestor.Object, TimeSpan.FromHours(1),
+                    () => Selector.Empty);
+                SourceFactory synchronizer = sink => new StartRecordingDataSource(fdv2Started);
+                SourceFactory fdv1Fallback = sink => new StartRecordingDataSource(fdv1Started);
+
+                var dataSystem = FDv2DataSource.CreateFDv2DataSource(new CapturingDataSourceUpdatesWithHeaders(),
+                    new List<SourceFactory> { initializer }, new List<SourceFactory> { synchronizer },
+                    new List<SourceFactory> { fdv1Fallback }, TestLogger);
+                using (dataSystem)
+                {
+                    _ = dataSystem.Start();
+                    var started = await Task.WhenAny(fdv1Started.Task, fdv2Started.Task,
+                        Task.Delay(TimeSpan.FromSeconds(5)));
+                    Assert.True(started == fdv1Started.Task,
+                        $"run {i}: " + (started == fdv2Started.Task ? "the FDv2 synchronizer started" : "nothing started"));
+                }
+            }
         }
 
         [Fact]

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using LaunchDarkly.Sdk.Internal.Concurrent;
 using LaunchDarkly.Sdk.Server.Subsystems;
 
@@ -70,7 +72,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
             // Data from a source that does not request persistence is served from memory only.
             if (_persistenceMode == DataSystemConfiguration.DataStoreMode.ReadWrite && allData.ShouldPersist)
             {
-                _persistentStore?.Init(allData);
+                _persistentStore?.Init(new DataStoreTypes.FullDataSet<DataStoreTypes.ItemDescriptor>(
+                    WithAllKinds(allData.Data), allData.ShouldPersist));
             }
         }
 
@@ -122,7 +125,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
 
             if (_persistentStore is ITransactionalDataStore txPersistentStore)
             {
-                txPersistentStore.Apply(changeSet);
+                txPersistentStore.Apply(changeSet.Type == DataStoreTypes.ChangeSetType.Full
+                    ? new DataStoreTypes.ChangeSet<DataStoreTypes.ItemDescriptor>(changeSet.Type, changeSet.Selector,
+                        WithAllKinds(changeSet.Data), changeSet.EnvironmentId, changeSet.FDv1Fallback,
+                        changeSet.ShouldPersist)
+                    : changeSet);
             }
             else
             {
@@ -172,7 +179,35 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
         private void ApplyFullChangeSetToLegacyStore(
             DataStoreTypes.ChangeSet<DataStoreTypes.ItemDescriptor> sortedChangeSet)
         {
-            _persistentStore.Init(new DataStoreTypes.FullDataSet<DataStoreTypes.ItemDescriptor>(sortedChangeSet.Data));
+            _persistentStore.Init(
+                new DataStoreTypes.FullDataSet<DataStoreTypes.ItemDescriptor>(WithAllKinds(sortedChangeSet.Data)));
+        }
+
+        /// <summary>
+        /// Returns the data with an empty collection added for each data kind it lacks.
+        /// </summary>
+        /// <remarks>
+        /// A full data set replaces all data, but it holds only the kinds that had items. A persistent store's
+        /// Init clears only the kinds it is given, so without this a payload with no segments would leave
+        /// stale segments in the store.
+        /// </remarks>
+        private static IEnumerable<KeyValuePair<DataStoreTypes.DataKind,
+            DataStoreTypes.KeyedItems<DataStoreTypes.ItemDescriptor>>> WithAllKinds(
+            IEnumerable<KeyValuePair<DataStoreTypes.DataKind,
+                DataStoreTypes.KeyedItems<DataStoreTypes.ItemDescriptor>>> data)
+        {
+            var result = data.ToList();
+            foreach (var kind in DataModel.AllDataKinds)
+            {
+                if (!result.Any(kv => kv.Key == kind))
+                {
+                    result.Add(new KeyValuePair<DataStoreTypes.DataKind,
+                        DataStoreTypes.KeyedItems<DataStoreTypes.ItemDescriptor>>(
+                        kind, DataStoreTypes.KeyedItems<DataStoreTypes.ItemDescriptor>.Empty()));
+                }
+            }
+
+            return result;
         }
 
         private bool ApplyPartialChangeSetToLegacyStore(

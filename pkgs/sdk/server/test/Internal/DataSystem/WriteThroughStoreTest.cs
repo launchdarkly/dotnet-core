@@ -182,6 +182,22 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
             }
         }
 
+        [Fact]
+        public void Init_ClearsKindsTheDataSetOmitsInPersistentStore()
+        {
+            var memoryStore = new InMemoryDataStore();
+            var persistentStore = new MockPersistentStore();
+            persistentStore.SetData(DataModel.Segments, "stale-segment", new ItemDescriptor(1, new TestItem("seg")));
+
+            using (var store = new WriteThroughStore(memoryStore, persistentStore,
+                       DataSystemConfiguration.DataStoreMode.ReadWrite))
+            {
+                store.Init(CreateTestDataSet());
+
+                Assert.Empty(persistentStore.GetAll(DataModel.Segments).Items);
+            }
+        }
+
         #endregion
 
         #region Get/GetAll Tests
@@ -441,6 +457,80 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
                 persistentStore.ResetCallTracking();
                 store.Get(TestDataKind, Item1Key);
                 Assert.False(persistentStore.WasGetCalled);
+            }
+        }
+
+        [Fact]
+        public void Apply_WithLegacyPersistentStore_FullChangeSet_ClearsKindsItOmits()
+        {
+            var memoryStore = new InMemoryDataStore();
+            var persistentStore = new MockPersistentStore();
+            persistentStore.SetData(DataModel.Features, "stale-flag", new ItemDescriptor(1, new TestItem("flag")));
+            persistentStore.SetData(DataModel.Segments, "stale-segment", new ItemDescriptor(1, new TestItem("seg")));
+
+            using (var store = new WriteThroughStore(memoryStore, persistentStore,
+                       DataSystemConfiguration.DataStoreMode.ReadWrite))
+            {
+                store.Apply(CreateFullChangeSet());
+
+                Assert.Empty(persistentStore.GetAll(DataModel.Features).Items);
+                Assert.Empty(persistentStore.GetAll(DataModel.Segments).Items);
+                Assert.NotNull(persistentStore.Get(TestDataKind, Item1Key));
+            }
+        }
+
+        [Fact]
+        public void Apply_WithTransactionalPersistentStore_FullChangeSet_ClearsKindsItOmits()
+        {
+            var memoryStore = new InMemoryDataStore();
+            var persistentStore = new MockTransactionalPersistentStore();
+            persistentStore.SetData(DataModel.Features, "stale-flag", new ItemDescriptor(1, new TestItem("flag")));
+            persistentStore.SetData(DataModel.Segments, "stale-segment", new ItemDescriptor(1, new TestItem("seg")));
+
+            using (var store = new WriteThroughStore(memoryStore, persistentStore,
+                       DataSystemConfiguration.DataStoreMode.ReadWrite))
+            {
+                store.Apply(CreateFullChangeSet());
+
+                Assert.True(persistentStore.WasApplyCalled);
+                Assert.Empty(persistentStore.GetAll(DataModel.Features).Items);
+                Assert.Empty(persistentStore.GetAll(DataModel.Segments).Items);
+                Assert.NotNull(persistentStore.Get(TestDataKind, Item1Key));
+            }
+        }
+
+        [Fact]
+        public void Apply_FullChangeSetWithNoItems_ClearsEveryKindInPersistentStore()
+        {
+            var memoryStore = new InMemoryDataStore();
+            var persistentStore = new MockPersistentStore();
+            persistentStore.SetData(DataModel.Features, "stale-flag", new ItemDescriptor(1, new TestItem("flag")));
+            persistentStore.SetData(DataModel.Segments, "stale-segment", new ItemDescriptor(1, new TestItem("seg")));
+
+            using (var store = new WriteThroughStore(memoryStore, persistentStore,
+                       DataSystemConfiguration.DataStoreMode.ReadWrite))
+            {
+                store.Apply(new ChangeSet<ItemDescriptor>(ChangeSetType.Full, Selector.Make(1, "state1"),
+                    ImmutableList<KeyValuePair<DataKind, KeyedItems<ItemDescriptor>>>.Empty, null));
+
+                Assert.Empty(persistentStore.GetAll(DataModel.Features).Items);
+                Assert.Empty(persistentStore.GetAll(DataModel.Segments).Items);
+            }
+        }
+
+        [Fact]
+        public void Apply_PartialChangeSet_LeavesOtherKindsInPersistentStore()
+        {
+            var memoryStore = new InMemoryDataStore();
+            var persistentStore = new MockPersistentStore();
+            persistentStore.SetData(DataModel.Segments, "segment", new ItemDescriptor(1, new TestItem("seg")));
+
+            using (var store = new WriteThroughStore(memoryStore, persistentStore,
+                       DataSystemConfiguration.DataStoreMode.ReadWrite))
+            {
+                store.Apply(CreatePartialChangeSet("key3", 30, new TestItem("item3")));
+
+                Assert.NotNull(persistentStore.Get(DataModel.Segments, "segment"));
             }
         }
 
@@ -1231,7 +1321,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
                     throw new InvalidOperationException("Init failed");
                 }
 
-                _data.Clear();
+                // Like the Redis and DynamoDB stores, replace only the kinds that are given.
                 foreach (var kindData in allData.Data)
                 {
                     _data[kindData.Key] = new Dictionary<string, ItemDescriptor>();

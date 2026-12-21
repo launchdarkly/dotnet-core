@@ -108,6 +108,13 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2Payloads
                 }
             }
 
+            // The object is required to be a JSON object. Anything else, such as null, cannot be read as the
+            // item it is meant to be.
+            if (obj.ValueKind != JsonValueKind.Object)
+            {
+                throw new JsonException($"put-object \"{AttributeObject}\" must be a JSON object, not {obj.ValueKind}");
+            }
+
             return new PutObject(version, kind, key, obj);
         }
 

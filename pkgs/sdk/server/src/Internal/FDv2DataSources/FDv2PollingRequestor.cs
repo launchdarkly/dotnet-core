@@ -28,6 +28,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         private readonly JsonSerializerOptions _jsonOptions;
         private readonly Dictionary<Uri, EntityTagHeaderValue> _etags = new Dictionary<Uri, EntityTagHeaderValue>();
 
+        // The request URI of the last response, whose entity tag DiscardLastResponse forgets. Guarded by _etags.
+        private Uri _lastResponseUri;
+
         internal FDv2PollingRequestor(LdClientContext context, Uri baseUri)
         {
             _baseUri = baseUri;
@@ -102,6 +105,32 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                             throw new UnsuccessfulResponseException((int)response.StatusCode, response.Headers);
                         }
 
+                        var headers = response.Headers
+                            .Select(h => new KeyValuePair<string, IEnumerable<string>>(h.Key, h.Value))
+                            .ToList();
+
+                        var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                        _log.Debug("Received FDv2 polling response");
+
+                        // Parse the response which contains an "events" array
+                        List<FDv2Event> events;
+                        try
+                        {
+                            events = FDv2Event.DeserializeEventsArray(content, _jsonOptions);
+                        }
+                        catch (JsonException e)
+                        {
+                            // The entity tag of a body that cannot be parsed is not kept, or the next request
+                            // could be answered "not modified" and the body never be received again.
+                            lock (_etags)
+                            {
+                                _etags.Remove(requestUri);
+                                _lastResponseUri = null;
+                            }
+                            throw new FDv2MalformedPollingResponseException(e, headers);
+                        }
+
                         lock (_etags)
                         {
                             if (response.Headers.ETag != null)
@@ -112,18 +141,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                             {
                                 _etags.Remove(requestUri);
                             }
+                            _lastResponseUri = requestUri;
                         }
-
-                        var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-
-                        _log.Debug("Received FDv2 polling response");
-
-                        // Parse the response which contains an "events" array
-                        var events = FDv2Event.DeserializeEventsArray(content, _jsonOptions);
-
-                        var headers = response.Headers
-                            .Select(h => new KeyValuePair<string, IEnumerable<string>>(h.Key, h.Value))
-                            .ToList();
 
                         return new FDv2PollingResponse(events, headers);
                     }
@@ -138,6 +157,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
                     throw new TimeoutException("FDv2 polling request with URL: " + requestUri.AbsoluteUri +
                                                " timed out after: " + _connectTimeout);
+                }
+            }
+        }
+
+        public void DiscardLastResponse()
+        {
+            lock (_etags)
+            {
+                if (_lastResponseUri != null)
+                {
+                    _etags.Remove(_lastResponseUri);
+                    _lastResponseUri = null;
                 }
             }
         }

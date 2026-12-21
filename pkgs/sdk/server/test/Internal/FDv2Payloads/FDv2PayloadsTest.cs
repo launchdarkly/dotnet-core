@@ -123,6 +123,17 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2Payloads
             Assert.Equal("abc123", flag.Salt);
         }
 
+        [Theory]
+        [InlineData("null")]
+        [InlineData("\"a string\"")]
+        [InlineData("[]")]
+        public void PutObject_ObjectThatIsNotAJsonObjectIsRejected(string objectJson)
+        {
+            var json = @"{""version"": 10, ""kind"": ""flag"", ""key"": ""test-flag"", ""object"": " + objectJson + "}";
+
+            Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<PutObject>(json, GetJsonOptions()));
+        }
+
         [Fact]
         public void PutObject_CanReserializeWithFlag()
         {

@@ -103,40 +103,31 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 var fdv1Fallback = HasFDv1FallbackHeader(response.Value.Headers);
                 var completed = ProcessPollingResponse(response.Value, fdv1Fallback);
 
-                // On a successful response carrying the directive, the changeset above already
-                // rode the FDv1Fallback flag through to the appliers, which trigger the fallback
-                // transition. Tear down the polling loop here so we stop hitting the server.
-                if (fdv1Fallback)
-                {
-                    _log.Info("LaunchDarkly polling response indicates fallback to FDv1");
-                    var fallbackError = new DataSourceStatus.ErrorInfo
-                    {
-                        Kind = DataSourceStatus.ErrorKind.Unknown,
-                        Time = DateTime.Now,
-                        FDv1Fallback = true
-                    };
-                    // Resolve _initTask so the polling source's Start() task doesn't leak when
-                    // ProcessChangeSet failed (e.g. transient data store error): Shutdown below
-                    // permanently cancels the poll loop, so the task would otherwise never
-                    // complete. TrySet is a no-op if ProcessChangeSet already set it to true.
-                    _initTask.TrySetResult(false);
-                    Shutdown(fallbackError);
-                    return;
-                }
-
                 // A response must contain at least one event, and must end in a changeset or a failure. A
                 // response that does neither is not valid, so report it as invalid data. An initializer then
                 // moves to the next initializer, and a synchronizer polls again.
-                if (!response.Value.Events.Any())
+                if (!completed)
                 {
-                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
-                        "FDv2 polling response contains no events");
+                    var message = response.Value.Events.Any()
+                        ? "FDv2 polling response ended before a payload was transferred"
+                        : "FDv2 polling response contains no events";
+                    _log.Error("LaunchDarkly polling request received invalid data: {0}", message);
+                    RejectResponse(DataSourceStatus.ErrorKind.InvalidData, message, fdv1Fallback);
                 }
-                else if (!completed)
+
+                // A response carrying the directive ends the polling loop, so we stop hitting the server, and
+                // the directive is reported whether or not the response could be used. On a successful response
+                // the changeset above already rode the FDv1Fallback flag through to the appliers.
+                if (fdv1Fallback)
                 {
-                    ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
-                        "FDv2 polling response ended before a payload was transferred");
+                    FallBackToFDv1();
                 }
+            }
+            catch (FDv2MalformedPollingResponseException ex) when (HasFDv1FallbackHeader(ex.Headers))
+            {
+                // The body cannot be used, but the directive in the headers still applies.
+                _log.Error("Polling request received malformed data: {0}", LogValues.ExceptionSummary(ex));
+                FallBackToFDv1();
             }
             catch (UnsuccessfulResponseException ex)
             {
@@ -214,9 +205,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             return false;
         }
 
-        private void ReportInvalidResponse(DataSourceStatus.ErrorKind kind, string message)
+        // A response that cannot be used is reported as interrupted, and its entity tag is forgotten so that the
+        // next poll receives it again and does not take a "not modified" for a payload that was never applied.
+        // When the response carries the FDv1 fallback directive, the directive is its outcome and is reported
+        // when the source shuts down. An interrupted status reported first could make the data system move on
+        // before it sees the directive.
+        private void RejectResponse(DataSourceStatus.ErrorKind kind, string message, bool fdv1Fallback)
         {
-            _log.Error("LaunchDarkly polling request received invalid data: {0}", message);
+            _requestor.DiscardLastResponse();
+            if (fdv1Fallback)
+            {
+                return;
+            }
 
             var errorInfo = new DataSourceStatus.ErrorInfo
             {
@@ -228,6 +228,18 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
         }
 
+        private void FallBackToFDv1()
+        {
+            _log.Info("LaunchDarkly polling response indicates fallback to FDv1");
+            var fallbackError = new DataSourceStatus.ErrorInfo
+            {
+                Kind = DataSourceStatus.ErrorKind.Unknown,
+                Time = DateTime.Now,
+                FDv1Fallback = true
+            };
+            Shutdown(fallbackError);
+        }
+
         // Returns true if the action is the outcome of the response, after which no more events are read.
         private bool ProcessProtocolAction(IFDv2ProtocolAction action, bool fdv1Fallback)
         {
@@ -237,31 +249,37 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                     ProcessChangeSet(changesetAction.Changeset, fdv1Fallback);
                     return true;
                 case FDv2ActionError errorAction:
-                    // The service could not send the payload, and a polling response has nothing after it
-                    // that could recover, so the data received so far is discarded.
-                    _log.Error("FDv2 error event: {0} - {1}", errorAction.Id, errorAction.Reason);
-                    ReportInvalidResponse(DataSourceStatus.ErrorKind.Unknown, errorAction.Reason);
+                    // The data received so far is discarded. A streaming connection can receive the payload
+                    // again after an error, and a polling response could in principle do the same, but the
+                    // response is treated as failed instead, and the next poll requests the payload again.
+                    _log.Info(
+                        "An issue was encountered receiving updates for payload '{0}' with reason: '{1}'. Automatic retry will occur.",
+                        errorAction.Id, errorAction.Reason);
+                    RejectResponse(DataSourceStatus.ErrorKind.Unknown, errorAction.Reason, fdv1Fallback);
                     return true;
                 case FDv2ActionGoodbye goodbyeAction:
                     _log.Info("FDv2 server disconnecting: {0}", goodbyeAction.Reason);
                     break;
                 case FDv2ActionInternalError internalErrorAction:
-                    _log.Error("FDv2 protocol error ({0}): {1}", internalErrorAction.ErrorType,
-                        internalErrorAction.Message);
                     switch (internalErrorAction.ErrorType)
                     {
                         case FDv2ProtocolErrorType.UnknownEvent:
                             // An event type this SDK does not know is skipped, so that the service can add
                             // event types.
+                            _log.Debug("Skipping an FDv2 event: {0}", internalErrorAction.Message);
                             break;
                         case FDv2ProtocolErrorType.JsonError:
                         case FDv2ProtocolErrorType.MissingPayload:
-                            ReportInvalidResponse(DataSourceStatus.ErrorKind.InvalidData,
+                            _log.Error("LaunchDarkly polling request received invalid data: {0}",
                                 internalErrorAction.Message);
+                            RejectResponse(DataSourceStatus.ErrorKind.InvalidData, internalErrorAction.Message,
+                                fdv1Fallback);
                             return true;
                         default:
-                            ReportInvalidResponse(DataSourceStatus.ErrorKind.Unknown,
+                            _log.Error("FDv2 protocol error ({0}): {1}", internalErrorAction.ErrorType,
                                 internalErrorAction.Message);
+                            RejectResponse(DataSourceStatus.ErrorKind.Unknown, internalErrorAction.Message,
+                                fdv1Fallback);
                             return true;
                     }
                     break;
@@ -284,13 +302,28 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             // This source delivers LaunchDarkly data, which it declares may be persisted. An initializer or
             // synchronizer declares that for every basis and delta it returns (DATASYSTEM 1.1.7 and 1.2.8).
-            var dataStoreChangeSet = FDv2ChangeSetTranslator.ToChangeSet(fdv2ChangeSet, _log, true,
-                environmentId: _environmentId, fdv1Fallback: fdv1Fallback);
+            DataStoreTypes.ChangeSet<DataStoreTypes.ItemDescriptor> dataStoreChangeSet;
+            try
+            {
+                dataStoreChangeSet = FDv2ChangeSetTranslator.ToChangeSet(fdv2ChangeSet, _log, true,
+                    environmentId: _environmentId, fdv1Fallback: fdv1Fallback);
+            }
+            catch (Exception e)
+            {
+                // An object in the payload could not be read, so none of the payload is applied.
+                _log.Error("LaunchDarkly polling request received invalid data: {0}", LogValues.ExceptionSummary(e));
+                RejectResponse(DataSourceStatus.ErrorKind.InvalidData, e.Message, fdv1Fallback);
+                return;
+            }
 
-            // If the update fails, then we wait until the next poll and try again.
-            // This is different from a streaming data source, which will need to re-start to get an initial
-            // payload.
-            if (!transactionalDataSourceUpdates.Apply(dataStoreChangeSet)) return;
+            // If the update fails, then we wait until the next poll and try again. The entity tag of the
+            // response is forgotten, so that the next poll receives the payload again. This is different from
+            // a streaming data source, which will need to re-start to get an initial payload.
+            if (!transactionalDataSourceUpdates.Apply(dataStoreChangeSet))
+            {
+                _requestor.DiscardLastResponse();
+                return;
+            }
 
             // Only mark as initialized after successfully applying a changeset
             if (!_initialized.GetAndSet(true))
@@ -334,6 +367,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // Prevent concurrent shutdown calls - only allow the first call to proceed
             // GetAndSet returns the OLD value, so if it was already true, we return early
             if (_shuttingDown.GetAndSet(true)) return;
+
+            // A source that shuts down before it has initialized will not initialize, so the task returned by
+            // Start is completed and nothing waits on it for good. This does nothing if it already completed.
+            _initTask.TrySetResult(false);
 
             _canceler?.Cancel();
             _dataSourceUpdates.UpdateStatus(DataSourceState.Off, errorInfo);

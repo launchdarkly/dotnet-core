@@ -91,7 +91,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
                 shouldPersist: _shouldPersist && allData.ShouldPersist
             );
 
-            return _destination.Apply(changeSet);
+            // A data source written for FDv1 relies on its sink to treat a successful Init as valid. Here Init
+            // becomes an Apply, which reports no status, so the adapter reports it. Without this, the action
+            // appliers of the composite that runs the data source would never see it as valid.
+            var applied = _destination.Apply(changeSet);
+            if (applied)
+            {
+                _destination.UpdateStatus(DataSourceState.Valid, null);
+            }
+            return applied;
         }
     }
 }

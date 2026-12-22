@@ -42,5 +42,14 @@ namespace LaunchDarkly.Sdk.Server.Subsystems
         /// <param name="newError">information about a new error, if any</param>
         /// <seealso cref="IDataSourceStatusProvider"/>
         void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError);
+
+        /// <summary>
+        /// Updates the status, with details that only the action appliers of the composite that runs the
+        /// data source act on. The details are not passed on toward the application.
+        /// </summary>
+        /// <param name="newState">the data source state</param>
+        /// <param name="newError">information about a new error, if any</param>
+        /// <param name="details">the details</param>
+        void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError, StatusDetails details);
     }
 }

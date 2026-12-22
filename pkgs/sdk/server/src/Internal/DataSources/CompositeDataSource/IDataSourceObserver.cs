@@ -15,6 +15,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         /// <param name="newState">the data source state</param>
         /// <param name="newError">information about a new error, if any</param>
-        void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError);
+        /// <param name="details">details that the data source reported with the status, which are empty if
+        /// it reported none</param>
+        void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError, StatusDetails details);
     }
 }

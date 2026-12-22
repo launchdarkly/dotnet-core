@@ -26,6 +26,75 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSystem
         }
 
         [Fact]
+        public void SecondSuccessInARowReportsTheResetThreshold()
+        {
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            adapter.Init(MakeDataSet());
+            adapter.UpdateStatus(DataSourceState.Valid, null);
+            adapter.UpdateStatus(DataSourceState.Valid, null);
+
+            Assert.Equal(new[] { false, true, false }, ResetFlags());
+        }
+
+        [Fact]
+        public void InterruptedStartsTheCountOfSuccessesAgain()
+        {
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            adapter.Init(MakeDataSet());
+            adapter.UpdateStatus(DataSourceState.Interrupted, null);
+            adapter.Init(MakeDataSet());
+            adapter.UpdateStatus(DataSourceState.Valid, null);
+
+            Assert.Equal(new[] { false, false, false, true }, ResetFlags());
+        }
+
+        [Fact]
+        public void SuccessfulUpsertCountsAsASuccess()
+        {
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            // A stream delivers a full data set, then a change to one item, and reports no status of its own.
+            adapter.Init(MakeDataSet());
+            Assert.True(adapter.Upsert(TestDataKind, "key1", new ItemDescriptor(2, new TestItem("item1"))));
+
+            // Each is reported as valid, and the second meets the reset threshold.
+            Assert.Equal(DataSourceState.Valid, _sink.StatusUpdates.ExpectValue().State);
+            Assert.Equal(DataSourceState.Valid, _sink.StatusUpdates.ExpectValue().State);
+            Assert.Equal(new[] { false, true }, ResetFlags());
+        }
+
+        [Fact]
+        public void UpsertThatTheStoreRejectsReportsNoStatus()
+        {
+            var adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            adapter.Init(MakeDataSet());
+            _sink.StatusUpdates.ExpectValue();
+            _sink.AppliesShouldFail = 1;
+            Assert.False(adapter.Upsert(TestDataKind, "key1", new ItemDescriptor(2, new TestItem("item1"))));
+
+            _sink.StatusUpdates.ExpectNoValue();
+        }
+
+        [Fact]
+        public void StatusWithDetailsFromTheSourcePassesThroughAndIsNotCounted()
+        {
+            IDataSourceUpdatesV2 adapter = new DataSourceUpdatesV2ToV1Adapter(_sink);
+
+            adapter.UpdateStatus(DataSourceState.Valid, null, new StatusDetails());
+            adapter.UpdateStatus(DataSourceState.Valid, null, new StatusDetails());
+            adapter.UpdateStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+
+            Assert.Equal(new[] { false, false, true }, ResetFlags());
+        }
+
+        private bool[] ResetFlags() =>
+            System.Linq.Enumerable.ToArray(
+                System.Linq.Enumerable.Select(_sink.AllStatusDetails, d => d.ResetThresholdMet));
+
+        [Fact]
         public void InitThatTheStoreRejectsReportsNoStatus()
         {
             _sink.AppliesShouldFail = 1;

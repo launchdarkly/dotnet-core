@@ -27,11 +27,12 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 }
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
             {
                 foreach (var dataSourceObserver in _observers)
                 {
-                    dataSourceObserver.UpdateStatus(newState, newError);
+                    dataSourceObserver.UpdateStatus(newState, newError, details);
                 }
             }
         }

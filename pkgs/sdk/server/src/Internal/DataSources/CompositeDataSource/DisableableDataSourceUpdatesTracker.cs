@@ -95,6 +95,17 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _updatesSink.UpdateStatus(newState, newError);
             }
 
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
+            {
+                if (IsDisabled)
+                {
+                    return;
+                }
+
+                _updatesSink.UpdateStatus(newState, newError, details);
+            }
+
             public bool Apply(ChangeSet<ItemDescriptor> changeSet)
             {
                 return !IsDisabled && _updatesSink.Apply(changeSet);

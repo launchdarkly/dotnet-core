@@ -55,6 +55,7 @@ namespace TestService
             "instance-id",
             "retry-conformance-fdv1-streaming",
             "retry-conformance-fdv1-polling",
+            "retry-conformance-fdv2",
             "persistent-data-store-redis",
             "persistent-data-store-dynamodb",
             "persistent-data-store-consul",

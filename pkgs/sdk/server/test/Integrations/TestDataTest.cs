@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using LaunchDarkly.Logging;
 using LaunchDarkly.Sdk.Server.Interfaces;
 using LaunchDarkly.Sdk.Server.Internal.Model;
 using Xunit;
@@ -67,6 +68,66 @@ namespace LaunchDarkly.Sdk.Server.Integrations
                     Assert.Equal(DataModel.Segments, coll.Key);
                     Assert.Empty(coll.Value.Items);
                 });
+        }
+
+        [Fact]
+        public void DataSourceThatIsNotStartedReportsNothing()
+        {
+            // A data source is built, and the test data changes before the data source is started.
+            _td.Build(BasicContext.WithDataSourceUpdates(_updates));
+
+            _td.Update(_td.Flag("flag1").On(true));
+            _td.UpdateStatus(DataSourceState.Interrupted, null);
+
+            _updates.Upserts.ExpectNoValue();
+            _updates.Inits.ExpectNoValue();
+            _updates.StatusUpdates.ExpectNoValue();
+
+            // The status is not kept, so the log says that it was ignored. The update to the data is kept and
+            // delivered later, which is only worth a debug message.
+            AssertLogMessageRegex(true, LogLevel.Warn,
+                "ignoring a status update to Interrupted because the data source has not been started yet");
+            AssertLogMessageRegex(true, LogLevel.Debug,
+                "not sending the update to \"flag1\" in features yet");
+        }
+
+        [Fact]
+        public void StartedDataSourceLogsNoWarningForAStatusUpdate()
+        {
+            CreateAndStart();
+
+            _td.UpdateStatus(DataSourceState.Interrupted, null);
+
+            Assert.Equal(DataSourceState.Interrupted, _updates.StatusUpdates.ExpectValue().State);
+            AssertLogMessageRegex(false, LogLevel.Warn, "ignoring a status update");
+        }
+
+        [Fact]
+        public void StartingDeliversAnUpdateMadeAfterTheDataSourceWasBuilt()
+        {
+            var ds = _td.Build(BasicContext.WithDataSourceUpdates(_updates));
+            _td.Update(_td.Flag("flag1").On(true));
+
+            Assert.True(ds.Start().IsCompleted);
+
+            // The update was not passed on when it was made, and starting delivers it with the rest of the
+            // data.
+            var data = TestUtils.NormalizeDataSet(_updates.Inits.ExpectValue());
+            Assert.Collection(data.Data,
+                coll =>
+                {
+                    Assert.Equal(DataModel.Features, coll.Key);
+                    Assert.Collection(coll.Value.Items,
+                        FlagItemAssertion("flag1", 1, json =>
+                            Assert.Equal(LdValue.Of(true), json.Get("on"))));
+                },
+                coll =>
+                {
+                    Assert.Equal(DataModel.Segments, coll.Key);
+                    Assert.Empty(coll.Value.Items);
+                });
+            Assert.Equal(DataSourceState.Valid, _updates.StatusUpdates.ExpectValue().State);
+            _updates.Upserts.ExpectNoValue();
         }
 
         [Fact]

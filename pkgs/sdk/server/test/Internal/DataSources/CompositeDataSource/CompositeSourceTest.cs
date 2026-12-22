@@ -540,6 +540,133 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             singleSource.Dispose();
         }
 
+        [Fact]
+        public void DataSourceThatThrowsOnDisposeDoesNotStopTheCompositeFromMovingOn()
+        {
+            var capturingSink = new CapturingDataSourceUpdatesWithHeaders();
+            ActionApplierFactory actionApplierFactory = (actionable) => new MockActionApplier(actionable);
+
+            SourceFactory throwingSourceFactory = (updatesSink) =>
+                new MockDataSourceWithStatusSequence(new[] { DataSourceState.Interrupted })
+                {
+                    UpdateSink = updatesSink,
+                    ThrowOnDispose = true
+                };
+            SourceFactory validSourceFactory = (updatesSink) =>
+                new MockDataSourceWithStatusSequence(new[] { DataSourceState.Valid })
+                {
+                    UpdateSink = updatesSink
+                };
+
+            var compositeSource = new CompositeSource("test-composite", capturingSink,
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (throwingSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2),
+                    (validSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2)
+                }, TestLogger);
+
+            _ = compositeSource.Start();
+
+            // The first source reports interrupted, and the applier moves on even though disposing of it throws.
+            WaitForStatus(capturingSink, DataSourceState.Valid);
+            Assert.False(compositeSource.IsAtFirst());
+
+            compositeSource.Dispose();
+        }
+
+        [Fact]
+        public async Task FactoryThatThrowsLeavesNoActionApplier()
+        {
+            var appliersCreated = 0;
+            ActionApplierFactory actionApplierFactory = (actionable) =>
+            {
+                appliersCreated++;
+                return new MockActionApplier(actionable);
+            };
+            SourceFactory throwingSourceFactory = (updatesSink) =>
+                throw new InvalidOperationException("the factory failed");
+
+            var compositeSource = new CompositeSource("test-composite", new CapturingDataSourceUpdatesWithHeaders(),
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (throwingSourceFactory, actionApplierFactory, CompositeEntryKind.FDv2)
+                }, TestLogger);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => compositeSource.Start());
+            Assert.Equal(0, appliersCreated);
+
+            compositeSource.Dispose();
+        }
+
+        [Fact]
+        public async Task StatusDetailsReachTheAppliersButNotTheStatusThatGoesOutward()
+        {
+            var outwardSink = new CapturingDataSourceUpdatesWithHeaders();
+            var observer = new DetailsRecordingObserver();
+            IDataSourceUpdatesV2 sourceSink = null;
+            SourceFactory sourceFactory = (updatesSink) =>
+            {
+                sourceSink = updatesSink;
+                return new MockDataSourceWithStatusSequence(new DataSourceState[0]);
+            };
+            var compositeSource = new CompositeSource("test-composite", outwardSink,
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (sourceFactory, actionable => observer, CompositeEntryKind.FDv2)
+                }, TestLogger);
+            await compositeSource.Start();
+
+            var reset = new StatusDetails { ResetThresholdMet = true };
+            sourceSink.UpdateStatus(DataSourceState.Valid, null);
+            sourceSink.UpdateStatus(DataSourceState.Valid, null, reset);
+
+            // The applier sees both statuses and the details of the second.
+            Assert.Equal(new List<(DataSourceState, bool)>
+                {
+                    (DataSourceState.Valid, false),
+                    (DataSourceState.Valid, true)
+                },
+                observer.Updates);
+
+            // Outward, the repeated status is dropped and no details are passed on.
+            Assert.Single(outwardSink.AllStatusDetails);
+            Assert.All(outwardSink.AllStatusDetails, details => Assert.False(details.ResetThresholdMet));
+
+            compositeSource.Dispose();
+        }
+
+        [Fact]
+        public async Task StatusDetailsFromADataSourceTheCompositeHasLeftAreDropped()
+        {
+            var observer = new DetailsRecordingObserver();
+            IDataSourceUpdatesV2 firstSourceSink = null;
+            SourceFactory firstSourceFactory = (updatesSink) =>
+            {
+                firstSourceSink = updatesSink;
+                return new MockDataSourceWithStatusSequence(new DataSourceState[0]);
+            };
+            SourceFactory secondSourceFactory = (updatesSink) =>
+                new MockDataSourceWithStatusSequence(new DataSourceState[0]);
+            ICompositeSourceActionable actionable = null;
+            var compositeSource = new CompositeSource("test-composite", new CapturingDataSourceUpdatesWithHeaders(),
+                new List<(SourceFactory Factory, ActionApplierFactory ActionApplierFactory, CompositeEntryKind Kind)>
+                {
+                    (firstSourceFactory, a => { actionable = a; return observer; }, CompositeEntryKind.FDv2),
+                    (secondSourceFactory, null, CompositeEntryKind.FDv2)
+                }, TestLogger);
+            await compositeSource.Start();
+
+            firstSourceSink.UpdateStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+            actionable.DisposeCurrent();
+            actionable.GoToNext();
+            await actionable.StartCurrent();
+            firstSourceSink.UpdateStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+
+            Assert.Equal(new List<(DataSourceState, bool)> { (DataSourceState.Valid, true) }, observer.Updates);
+
+            compositeSource.Dispose();
+        }
+
         private void WaitForStatus(CapturingDataSourceUpdatesWithHeaders sink, DataSourceState state,
             TimeSpan? timeout = null)
         {
@@ -554,6 +681,30 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
         // Mock implementations
 
+        private class DetailsRecordingObserver : IDataSourceObserver
+        {
+            private readonly object _lock = new object();
+            private readonly List<(DataSourceState, bool)> _updates = new List<(DataSourceState, bool)>();
+
+            public List<(DataSourceState, bool)> Updates
+            {
+                get { lock (_lock) { return new List<(DataSourceState, bool)>(_updates); } }
+            }
+
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
+            {
+                lock (_lock)
+                {
+                    _updates.Add((newState, details.ResetThresholdMet));
+                }
+            }
+
+            public void Apply(ChangeSet<ItemDescriptor> changeSet)
+            {
+            }
+        }
+
         private class MockActionApplier : IDataSourceObserver
         {
             private readonly ICompositeSourceActionable _actionable;
@@ -565,7 +716,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _capturingUpdates = new CapturingDataSourceUpdatesWithHeaders();
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
             {
                 // Capture the status update
                 _capturingUpdates.UpdateStatus(newState, newError);
@@ -607,7 +759,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _capturingUpdates = new CapturingDataSourceUpdatesWithHeaders();
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
             {
                 // Capture the status update
                 _capturingUpdates.UpdateStatus(newState, newError);
@@ -639,6 +792,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
             private readonly TaskCompletionSource<bool> _startCompletionSource;
             private bool _initialized;
             internal IDataSourceUpdatesV2 UpdateSink { get; set; }
+            internal bool ThrowOnDispose { get; set; }
 
             public MockDataSourceWithStatusSequence(DataSourceState[] statusSequence)
             {
@@ -678,7 +832,10 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
 
             public void Dispose()
             {
-                // Nothing to dispose
+                if (ThrowOnDispose)
+                {
+                    throw new InvalidOperationException("dispose failed");
+                }
             }
         }
 
@@ -695,7 +852,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.DataSources
                 _onActionTriggered = onActionTriggered;
             }
 
-            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError)
+            public void UpdateStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+                StatusDetails details)
             {
                 // Capture the status update
                 _capturingUpdates.UpdateStatus(newState, newError);

@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Linq;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using LaunchDarkly.EventSource;
 using LaunchDarkly.Logging;
@@ -65,6 +66,20 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         private readonly AtomicBoolean _shuttingDown = new AtomicBoolean(false);
 
         /// <summary>
+        /// How long a stream must stay healthy, from its first valid result, before the source reports that its
+        /// reset threshold is met.
+        /// </summary>
+        internal static readonly TimeSpan DefaultResetThreshold = TimeSpan.FromSeconds(60);
+
+        private readonly TimeSpan _resetThreshold;
+
+        // The pending report that the reset threshold is met, for the current stream. A failure cancels it
+        // under the lock before reporting the failure, and the timer reports under the same lock, so a reset
+        // can never be reported for a stream after its failure.
+        private readonly object _resetTimerLock = new object();
+        private CancellationTokenSource _resetTimer;
+
+        /// <summary>
         /// Returns a string representation of this data source for informational purposes.
         /// </summary>
         public override string ToString() => "FDv2StreamingDataSource";
@@ -75,9 +90,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             Uri baseUri,
             TimeSpan initialReconnectDelay,
             SelectorSource selectorSource,
-            EventSourceCreator eventSourceCreator = null
+            EventSourceCreator eventSourceCreator = null,
+            TimeSpan? resetThreshold = null
         )
         {
+            _resetThreshold = resetThreshold ?? DefaultResetThreshold;
             _log = context.Logger.SubLogger(LogNames.FDv2DataSourceSubLog);
             _log.Debug("Created LaunchDarkly streaming data source");
 
@@ -107,6 +124,7 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             _es.MessageReceived += OnMessage;
             _es.Error += OnError;
             _es.Opened += OnOpen;
+            _es.Closed += OnClosed;
         }
 
         public void Dispose()
@@ -136,9 +154,77 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             // GetAndSet returns the OLD value, so if it was already true, we return early
             if (_shuttingDown.GetAndSet(true)) return;
 
+            // A report after shutdown is dropped anyway, since the composite has cut off this source's sink by
+            // then, or the failure that led here already cancelled the timer.
+            CancelResetTimerWithoutLock();
+
             _es.Close();
 
-            _dataSourceUpdates.UpdateStatus(DataSourceState.Off, errorInfo);
+            ReportStatus(DataSourceState.Off, errorInfo);
+        }
+
+        // Reports a status. The details overload is used whenever the sink supports it, so that the composite
+        // knows this source reports its own reset threshold.
+        private void ReportStatus(DataSourceState newState, DataSourceStatus.ErrorInfo? newError,
+            StatusDetails details = default)
+        {
+            if (_dataSourceUpdates is IDataSourceUpdatesV2 updatesWithDetails)
+            {
+                updatesWithDetails.UpdateStatus(newState, newError, details);
+            }
+            else
+            {
+                _dataSourceUpdates.UpdateStatus(newState, newError);
+            }
+        }
+
+        // Starts timing a healthy stream, unless that is already being timed.
+        private void ArmResetTimer()
+        {
+            lock (_resetTimerLock)
+            {
+                if (_resetTimer != null || _shuttingDown.Get())
+                {
+                    return;
+                }
+
+                var canceller = new CancellationTokenSource();
+                _resetTimer = canceller;
+                _ = Task.Delay(_resetThreshold, canceller.Token).ContinueWith(delayTask =>
+                {
+                    if (delayTask.IsCanceled)
+                    {
+                        return;
+                    }
+                    lock (_resetTimerLock)
+                    {
+                        if (_resetTimer != canceller || _shuttingDown.Get())
+                        {
+                            return;
+                        }
+                        _resetTimer = null;
+                        ReportStatus(DataSourceState.Valid, null, new StatusDetails { ResetThresholdMet = true });
+                    }
+                }, TaskScheduler.Default);
+            }
+        }
+
+        // Stops timing the stream. A failure calls this before it reports anything.
+        private void CancelResetTimer()
+        {
+            lock (_resetTimerLock)
+            {
+                _resetTimer?.Cancel();
+                _resetTimer = null;
+            }
+        }
+
+        // Stops timing the stream without taking the reset timer's lock, for a caller that the composite may
+        // have reached while holding its own lock, as it does when it disposes of this source. The timer may
+        // hold the reset timer's lock while its report waits for the composite.
+        private void CancelResetTimerWithoutLock()
+        {
+            Interlocked.Exchange(ref _resetTimer, null)?.Cancel();
         }
 
         public Task<bool> Start()
@@ -167,8 +253,9 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Time = DateTime.Now,
                 Recoverable = true
             };
-            _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
-            
+            CancelResetTimer();
+            ReportStatus(DataSourceState.Interrupted, errorInfo);
+
             _es.Restart(false);
         }
 
@@ -181,7 +268,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 Time = DateTime.Now,
                 Recoverable = true
             };
-            _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
+            CancelResetTimer();
+            ReportStatus(DataSourceState.Interrupted, errorInfo);
             if (_storeStatusMonitoringEnabled) return;
 
             // If the value before the set was false, then we log the warning.
@@ -255,7 +343,11 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                             return;
                         }
 
-                        _dataSourceUpdates.UpdateStatus(DataSourceState.Valid, null);
+                        ReportStatus(DataSourceState.Valid, null);
+
+                        // The stream is healthy from its first valid result. If it stays healthy for the reset
+                        // threshold, the source reports that.
+                        ArmResetTimer();
                     }
                     else
                     {
@@ -312,12 +404,16 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
         {
             var ex = e.Exception;
             DataSourceStatus.ErrorInfo errorInfo;
+            var failureClass = FailureClass.Normal;
 
             if (ex is EventSourceServiceUnsuccessfulResponseException respEx)
             {
                 var status = respEx.StatusCode;
-                var recoverable = HttpErrors.IsRecoverable(status);
-                errorInfo = DataSourceStatus.ErrorInfo.FromHttpError(status, recoverable);
+                // Every failure is retried: a normal one by this source, and an unexpected one by the data
+                // system after a delay. So the error is reported as recoverable either way.
+                failureClass = HttpErrors.ClassifyAndLogHttpFailure(_log, status, "in streaming connection",
+                    "will retry");
+                errorInfo = DataSourceStatus.ErrorInfo.FromHttpError(status, true);
 
                 // Check for LD fallback header
                 if (respEx.Headers != null)
@@ -329,14 +425,6 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 }
 
                 RecordStreamInit(true);
-                if (!recoverable)
-                {
-                    _log.Error(HttpErrors.ErrorMessage(status, "streaming connection", ""));
-                }
-                else
-                {
-                    _log.Warn(HttpErrors.ErrorMessage(status, "streaming connection", "will retry"));
-                }
             }
             else
             {
@@ -345,15 +433,19 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 _log.Debug(LogValues.ExceptionTrace(ex));
             }
 
-            if (errorInfo.Recoverable)
+            // The stream has failed, so it is no longer healthy.
+            CancelResetTimer();
+
+            if (failureClass == FailureClass.Normal)
             {
-                _dataSourceUpdates.UpdateStatus(DataSourceState.Interrupted, errorInfo);
+                ReportStatus(DataSourceState.Interrupted, errorInfo);
                 return;
             }
             else
             {
-                // Make _initTask complete to tell the client to stop waiting for initialization. We use
-                // TrySetResult rather than SetResult here because it might have already been completed
+                // An unexpected failure is not retried by this source. It stops, and the data system decides
+                // when to try again. Make _initTask complete to tell the client to stop waiting for this source.
+                // We use TrySetResult rather than SetResult here because it might have already been completed
                 // (if, for instance, the stream started successfully, then restarted and got a 401).
                 _initTask.TrySetResult(false);
                 Shutdown(errorInfo);
@@ -380,6 +472,15 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
 
             _log.Debug("EventSource Opened");
             RecordStreamInit(false);
+        }
+
+        private void OnClosed(object sender, StateChangedEventArgs e)
+        {
+            // A stream that has ended is no longer healthy, whatever ended it. The server can close a stream
+            // without an error, so the timer is stopped here and not only when a stream fails. The next
+            // stream is then timed from its own first valid result. The event source also raises this event
+            // inside Close, which Shutdown calls, so the reset timer's lock is not taken.
+            CancelResetTimerWithoutLock();
         }
 
         private void RecordStreamInit(bool failed)

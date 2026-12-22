@@ -1,5 +1,20 @@
 # Changelog
 
+## [8.20.0](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v8.19.0...LaunchDarkly.ServerSdk-v8.20.0) (2026-12-22)
+
+
+### Features
+
+* Park FDv2 synchronizers instead of retiring them on unexpected failures ([#448](https://github.com/launchdarkly/dotnet-core/issues/448)) ([02d44e4](https://github.com/launchdarkly/dotnet-core/commit/02d44e47eaf870040ba5ec5201725c12f6c46ff1))
+
+
+### Bug Fixes
+
+* Clear stale persistent store data when an FDv2 full transfer has no items of a kind ([#449](https://github.com/launchdarkly/dotnet-core/issues/449)) ([f9c4ffc](https://github.com/launchdarkly/dotnet-core/commit/f9c4ffcfba302799b7706761c038fb3f8f63b268))
+* Don't engage the FDv1 fallback when no FDv2 synchronizer is configured ([#452](https://github.com/launchdarkly/dotnet-core/issues/452)) ([35c3958](https://github.com/launchdarkly/dotnet-core/commit/35c395856a36f42bdce8d53743c984c34be203df))
+* Fall back from a silent FDv2 synchronizer during startup ([#402](https://github.com/launchdarkly/dotnet-core/issues/402)) ([a640045](https://github.com/launchdarkly/dotnet-core/commit/a640045ed773a39c87cd9285b500a3db00346628))
+* Report one outcome for each FDv2 polling response ([#453](https://github.com/launchdarkly/dotnet-core/issues/453)) ([90b59c9](https://github.com/launchdarkly/dotnet-core/commit/90b59c9cf3cdff3a25e5bf77289327a6b6db2ed0))
+
 ## [8.19.0](https://github.com/launchdarkly/dotnet-core/compare/LaunchDarkly.ServerSdk-v8.18.0...LaunchDarkly.ServerSdk-v8.19.0) (2026-12-04)
 
 

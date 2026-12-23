@@ -50,8 +50,17 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
             ActionApplierFactory fdv1FallbackApplierFactory =
                 (actionable) => new FDv1FallbackActionApplier(actionable);
 
+            // The FDv1 fallback replaces the FDv2 synchronizers. Without an FDv2 synchronizer, there is
+            // nothing to replace, so the data system does not use the FDv1 fallback. An FDv1 entry after
+            // the initializers would otherwise start when the initializers finish or send the directive.
+            var useFdv1Fallback = Any(synchronizers) && Any(fdv1Synchronizers);
+            if (!Any(synchronizers) && Any(fdv1Synchronizers))
+            {
+                sublogger.Warn("An FDv1 fallback is configured without an FDv2 synchronizer; the FDv1 fallback is not used");
+            }
+
             var initializationTracker =
-                new InitializationTracker(Any(initializers), Any(synchronizers), Any(fdv1Synchronizers));
+                new InitializationTracker(Any(initializers), Any(synchronizers), useFdv1Fallback);
             var initializationObserver =
                 new InitializationObserver(initializationTracker, DataSourceCategory.Initializers);
             var synchronizationObserver =
@@ -110,8 +119,8 @@ namespace LaunchDarkly.Sdk.Server.Internal.FDv2DataSources
                 ));
             }
 
-            // Add the FDv1 fallback synchronizers composite if provided
-            if (fdv1Synchronizers != null && fdv1Synchronizers.Count > 0)
+            // Add the FDv1 fallback synchronizers composite if it is used
+            if (useFdv1Fallback)
             {
                 underlyingComposites.Add((
                     // Create fdv1SynchronizersCompositeSource with action logic unique to fdv1Synchronizers
